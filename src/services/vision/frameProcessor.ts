@@ -1,0 +1,541 @@
+import type { NormalizedBoundingBox, ScanRegion } from '../../types/study';
+import { devLog } from '../../utils/devLogger';
+import {
+  buildSignatureFromGrayscale,
+  type FrameThumbSignature,
+} from './sceneChangeDetector';
+import {
+  classifyFrameVisibility,
+  computeSmartQuestionCropRect,
+  DEFAULT_SCAN_REGION,
+  mapScanRegionToSourceRect,
+  preprocessRgbaForOcr,
+  type AdaptiveEnhanceMetrics,
+  type FrameVisibilityStatus,
+  type SourceCropRect,
+} from './scanGeometry';
+
+export interface PreparedCanvasFrame {
+  canvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+  isBlankFrame: boolean;
+  metrics: AdaptiveEnhanceMetrics;
+  meanLuminance: number;
+  contrastStdDev: number;
+  snapshotDataUrl?: string;
+}
+
+export interface VisionJpegCapture {
+  base64: string;
+  mimeType: 'image/jpeg';
+  dataUrl: string;
+  width: number;
+  height: number;
+  sizeKb: number;
+  isBlankFrame: boolean;
+  visibilityStatus: FrameVisibilityStatus;
+  sharpnessScore: number;
+}
+
+export interface FramePreprocessOptions {
+  maxDimension: number;
+  scanRegion?: ScanRegion;
+  objectFit?: 'contain' | 'cover';
+  viewportWidth?: number;
+  viewportHeight?: number;
+  digitalZoom?: number;
+  includeSnapshotDataUrl?: boolean;
+}
+
+const THUMB_W = 96;
+const THUMB_H = 72;
+
+let thumbCanvas: HTMLCanvasElement | null = null;
+let thumbCtx: CanvasRenderingContext2D | null = null;
+let ocrCanvas: HTMLCanvasElement | null = null;
+let ocrCtx: CanvasRenderingContext2D | null = null;
+let visionCanvas: HTMLCanvasElement | null = null;
+let visionCtx: CanvasRenderingContext2D | null = null;
+let snapCanvas: HTMLCanvasElement | null = null;
+let snapCtx: CanvasRenderingContext2D | null = null;
+let exposureCanvas: HTMLCanvasElement | null = null;
+let exposureCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Releases cached offscreen canvas backing stores when ending a scanning session.
+ */
+export function releaseFrameProcessorBuffers(): void {
+  for (const canvas of [thumbCanvas, ocrCanvas, visionCanvas, snapCanvas, exposureCanvas]) {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+  thumbCanvas = null;
+  thumbCtx = null;
+  ocrCanvas = null;
+  ocrCtx = null;
+  visionCanvas = null;
+  visionCtx = null;
+  snapCanvas = null;
+  snapCtx = null;
+  exposureCanvas = null;
+  exposureCtx = null;
+}
+
+/**
+ * Verifies video readiness before capturing an image frame.
+ */
+export function isVideoElementReady(video: HTMLVideoElement | null): video is HTMLVideoElement {
+  if (!video) return false;
+  return (
+    video.readyState >= 2 &&
+    video.videoWidth > 0 &&
+    video.videoHeight > 0 &&
+    !video.ended
+  );
+}
+
+/**
+ * Samples a 96x72 grayscale signature strictly inside the active scan region
+ * for sub-millisecond local scene-change and motion-stability checks.
+ */
+export function sampleVideoSignature(
+  video: HTMLVideoElement,
+  scanRegion: ScanRegion = DEFAULT_SCAN_REGION,
+  objectFit: 'contain' | 'cover' = 'contain',
+  digitalZoom = 1
+): FrameThumbSignature | null {
+  if (!isVideoElementReady(video)) return null;
+
+  if (!thumbCanvas) {
+    thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = THUMB_W;
+    thumbCanvas.height = THUMB_H;
+    thumbCtx = thumbCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!thumbCtx) return null;
+
+  const rect = mapScanRegionToSourceRect({
+    sourceWidth: video.videoWidth,
+    sourceHeight: video.videoHeight,
+    viewportWidth: video.clientWidth,
+    viewportHeight: video.clientHeight,
+    objectFit,
+    region: scanRegion,
+    digitalZoom,
+  });
+
+  thumbCtx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, THUMB_W, THUMB_H);
+  const { data } = thumbCtx.getImageData(0, 0, THUMB_W, THUMB_H);
+  const gray = new Uint8Array(THUMB_W * THUMB_H);
+
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    gray[p] = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
+  }
+
+  return buildSignatureFromGrayscale(gray, THUMB_W, THUMB_H);
+}
+
+/**
+ * Samples local luminance and highlight-clipping ratio around a normalized camera sensor point
+ * to guide automatic exposure adjustment without overexposing highlights.
+ */
+export function sampleLocalRegionExposure(
+  video: HTMLVideoElement,
+  camNormX: number,
+  camNormY: number
+): { meanLuminance: number; highlightRatio: number } | null {
+  if (!isVideoElementReady(video)) return null;
+
+  const PATCH_DIM = 48;
+  if (!exposureCanvas) {
+    exposureCanvas = document.createElement('canvas');
+    exposureCanvas.width = PATCH_DIM;
+    exposureCanvas.height = PATCH_DIM;
+    exposureCtx = exposureCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!exposureCtx) return null;
+
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const boxW = Math.max(24, Math.round(vw * 0.16));
+  const boxH = Math.max(24, Math.round(vh * 0.16));
+  const cx = Math.max(0, Math.min(1, camNormX)) * vw;
+  const cy = Math.max(0, Math.min(1, camNormY)) * vh;
+  const sx = Math.max(0, Math.min(vw - boxW, Math.round(cx - boxW / 2)));
+  const sy = Math.max(0, Math.min(vh - boxH, Math.round(cy - boxH / 2)));
+
+  exposureCtx.drawImage(video, sx, sy, boxW, boxH, 0, 0, PATCH_DIM, PATCH_DIM);
+  const { data } = exposureCtx.getImageData(0, 0, PATCH_DIM, PATCH_DIM);
+  const total = PATCH_DIM * PATCH_DIM;
+  let lumSum = 0;
+  let highlights = 0;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+    lumSum += y;
+    if (y >= 245) {
+      highlights += 1;
+    }
+  }
+
+  return {
+    meanLuminance: lumSum / total,
+    highlightRatio: highlights / total,
+  };
+}
+
+/**
+ * Captures a crisp, scan-region-cropped, size-bounded JPEG frame from a live video or image
+ * for AI Vision fallback when local OCR uncertainty is high.
+ */
+export function captureJpegForVision(
+  source: HTMLVideoElement | HTMLImageElement,
+  srcWidth: number,
+  srcHeight: number,
+  maxDimension = 1024,
+  quality = 0.85,
+  cropOptions?: {
+    scanRegion?: ScanRegion;
+    objectFit?: 'contain' | 'cover';
+    viewportWidth?: number;
+    viewportHeight?: number;
+    digitalZoom?: number;
+    explicitSourceRect?: SourceCropRect;
+  }
+): VisionJpegCapture {
+  if (srcWidth <= 0 || srcHeight <= 0) {
+    throw new Error('Cannot capture frame from zero-dimension source.');
+  }
+
+  const rect = cropOptions?.explicitSourceRect
+    ? cropOptions.explicitSourceRect
+    : cropOptions?.scanRegion || (cropOptions?.digitalZoom && cropOptions.digitalZoom > 1)
+      ? mapScanRegionToSourceRect({
+          sourceWidth: srcWidth,
+          sourceHeight: srcHeight,
+          viewportWidth: cropOptions?.viewportWidth,
+          viewportHeight: cropOptions?.viewportHeight,
+          objectFit: cropOptions?.objectFit ?? 'contain',
+          region: cropOptions?.scanRegion ?? DEFAULT_SCAN_REGION,
+          digitalZoom: cropOptions?.digitalZoom,
+        })
+      : { sx: 0, sy: 0, sw: srcWidth, sh: srcHeight };
+
+  const maxDim = Math.max(480, Math.min(1600, maxDimension));
+  const scale = Math.min(1.5, maxDim / Math.max(rect.sw, rect.sh));
+  const targetScale = scale > 1 ? Math.min(1.35, scale) : scale;
+  const width = Math.max(1, Math.round(rect.sw * targetScale));
+  const height = Math.max(1, Math.round(rect.sh * targetScale));
+
+  if (!visionCanvas) {
+    visionCanvas = document.createElement('canvas');
+    visionCtx = visionCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!visionCanvas || !visionCtx) {
+    throw new Error('Canvas 2D context is unavailable.');
+  }
+
+  if (visionCanvas.width !== width) visionCanvas.width = width;
+  if (visionCanvas.height !== height) visionCanvas.height = height;
+
+  visionCtx.imageSmoothingEnabled = true;
+  visionCtx.imageSmoothingQuality = 'high';
+  visionCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+
+  // Sampled luminance/contrast & Laplacian edge sharpness check
+  const { data } = visionCtx.getImageData(0, 0, width, height);
+  const stride = Math.max(2, Math.floor(Math.min(width, height) / 90));
+  let sum = 0;
+  let count = 0;
+  let lapSum = 0;
+  let activeLapSum = 0;
+  let activeLapCount = 0;
+  const lumSamples: number[] = [];
+
+  const lumAt = (px: number, py: number) => {
+    const idx = (py * width + px) * 4;
+    return 0.2126 * data[idx] + 0.7152 * data[idx + 1] + 0.0722 * data[idx + 2];
+  };
+
+  for (let py = 1; py < height - 1; py += stride) {
+    for (let px = 1; px < width - 1; px += stride) {
+      const y = lumAt(px, py);
+      lumSamples.push(y);
+      sum += y;
+      const lap = Math.abs(
+        4 * y - lumAt(px - 1, py) - lumAt(px + 1, py) - lumAt(px, py - 1) - lumAt(px, py + 1)
+      );
+      lapSum += lap;
+      if (lap >= 8) {
+        activeLapSum += lap;
+        activeLapCount++;
+      }
+      count++;
+    }
+  }
+
+  const mean = sum / Math.max(1, count);
+  let sqDiff = 0;
+  for (const y of lumSamples) {
+    const d = y - mean;
+    sqDiff += d * d;
+  }
+  const stdDev = Math.sqrt(sqDiff / Math.max(1, count));
+  const rawLapAvg = lapSum / Math.max(1, count);
+  const activeLapAvg = activeLapCount >= 6 ? activeLapSum / activeLapCount : 0;
+  const sharpnessScore = Math.max(rawLapAvg, activeLapAvg * 0.28);
+  const visibilityStatus = classifyFrameVisibility({
+    meanLuminance: mean,
+    contrastStdDev: stdDev,
+    sharpnessScore,
+  });
+  const isBlankFrame =
+    visibilityStatus === 'blank' ||
+    visibilityStatus === 'dark' ||
+    visibilityStatus === 'glare';
+
+  // Adaptive document text clarity enhancement for worksheets & printed tests
+  if (!isBlankFrame && mean >= 70 && stdDev >= 12 && width >= 64 && height >= 64) {
+    const minLum = Math.max(0, mean - 2.5 * stdDev);
+    const maxLum = Math.min(255, mean + 2.0 * stdDev);
+    const range = Math.max(20, maxLum - minLum);
+
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+      // Stretch contrast softly around text luminance to sharpen dark text against paper
+      const stretchedY = Math.max(0, Math.min(255, ((y - minLum) / range) * 255));
+      const delta = (stretchedY - y) * 0.35;
+
+      data[i] = Math.max(0, Math.min(255, Math.round(r + delta)));
+      data[i + 1] = Math.max(0, Math.min(255, Math.round(g + delta)));
+      data[i + 2] = Math.max(0, Math.min(255, Math.round(b + delta)));
+    }
+    visionCtx.putImageData(new ImageData(data, width, height), 0, 0);
+  }
+
+  const TARGET_MAX_BASE64_CHARS = 260_000;
+  let dataUrl = visionCanvas.toDataURL('image/jpeg', quality);
+  let base64 = dataUrl.split(',')[1] ?? '';
+
+  if (base64.length > TARGET_MAX_BASE64_CHARS && quality > 0.72) {
+    dataUrl = visionCanvas.toDataURL('image/jpeg', 0.72);
+    base64 = dataUrl.split(',')[1] ?? '';
+  }
+  if (base64.length > TARGET_MAX_BASE64_CHARS && quality > 0.62) {
+    dataUrl = visionCanvas.toDataURL('image/jpeg', 0.62);
+    base64 = dataUrl.split(',')[1] ?? '';
+  }
+  if (base64.length > 340_000 && Math.max(width, height) > 960) {
+    const downScale = 960 / Math.max(width, height);
+    const dw = Math.max(1, Math.round(width * downScale));
+    const dh = Math.max(1, Math.round(height * downScale));
+    const tmp = document.createElement('canvas');
+    tmp.width = dw;
+    tmp.height = dh;
+    const tmpCtx = tmp.getContext('2d');
+    if (tmpCtx) {
+      tmpCtx.imageSmoothingEnabled = true;
+      tmpCtx.imageSmoothingQuality = 'high';
+      tmpCtx.drawImage(visionCanvas, 0, 0, width, height, 0, 0, dw, dh);
+      dataUrl = tmp.toDataURL('image/jpeg', 0.74);
+      base64 = dataUrl.split(',')[1] ?? '';
+    }
+    tmp.width = 0;
+    tmp.height = 0;
+  }
+
+  const sizeKb = Math.round((base64.length * 3) / 4 / 1024);
+
+  devLog('vision-jpeg-capture', {
+    width,
+    height,
+    sizeKb,
+    isBlankFrame,
+    visibilityStatus,
+    sharpnessScore: Number(sharpnessScore.toFixed(2)),
+  });
+
+  return {
+    base64,
+    mimeType: 'image/jpeg',
+    dataUrl,
+    width,
+    height,
+    sizeKb,
+    isBlankFrame,
+    visibilityStatus,
+    sharpnessScore: Number(sharpnessScore.toFixed(2)),
+  };
+}
+
+/**
+ * Decodes an uploaded image Blob/File and converts it to a size-bounded JPEG capture.
+ */
+export async function captureImageBlobForVision(
+  blob: Blob,
+  maxDimension = 1024
+): Promise<VisionJpegCapture> {
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode the selected image file.'));
+      el.src = objectUrl;
+    });
+
+    if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      throw new Error('Selected image has invalid dimensions.');
+    }
+
+    return captureJpegForVision(img, img.naturalWidth, img.naturalHeight, maxDimension);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+/**
+ * Refines an already-captured frame/image JPEG tightly around the detected complete
+ * question bounding box, stripping peripheral browser tabs, mobile text, sidebars,
+ * and half-cut fragments before sending to Vision AI.
+ */
+export async function cropVisionCaptureByFocusBox(
+  capture: VisionJpegCapture,
+  focusBox: NormalizedBoundingBox | undefined,
+  maxDimension = 1280
+): Promise<VisionJpegCapture> {
+  if (!focusBox || !capture.dataUrl) {
+    return capture;
+  }
+
+  const cropRect = computeSmartQuestionCropRect({
+    focusBox,
+    sourceWidth: capture.width,
+    sourceHeight: capture.height,
+  });
+  if (!cropRect) {
+    return capture;
+  }
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode captured JPEG for smart crop.'));
+      el.src = capture.dataUrl;
+    });
+
+    const smartCapture = captureJpegForVision(
+      img,
+      img.naturalWidth || capture.width,
+      img.naturalHeight || capture.height,
+      Math.min(maxDimension, 1120),
+      0.82,
+      { explicitSourceRect: cropRect }
+    );
+
+    if (smartCapture.isBlankFrame || !smartCapture.base64) {
+      return capture;
+    }
+
+    devLog('smart-question-crop-applied', {
+      from: `${capture.width}x${capture.height}`,
+      to: `${smartCapture.width}x${smartCapture.height}`,
+      sizeKb: smartCapture.sizeKb,
+    });
+    return smartCapture;
+  } catch {
+    return capture;
+  }
+}
+
+/**
+ * Crops the scan region onto a reusable offscreen canvas, upscales small crops
+ * cleanly when needed, and applies edge-preserving denoise + adaptive illumination
+ * normalization for high-accuracy OCR on small text, math symbols, and uneven lighting.
+ */
+export function extractAndPreprocessFrame(
+  source: HTMLVideoElement | HTMLImageElement,
+  srcWidth: number,
+  srcHeight: number,
+  options: FramePreprocessOptions
+): PreparedCanvasFrame {
+  if (srcWidth <= 0 || srcHeight <= 0) {
+    throw new Error('Cannot extract frame from a source with zero dimensions.');
+  }
+
+  const rect =
+    options.scanRegion || (options.digitalZoom && options.digitalZoom > 1)
+      ? mapScanRegionToSourceRect({
+          sourceWidth: srcWidth,
+          sourceHeight: srcHeight,
+          viewportWidth: options.viewportWidth,
+          viewportHeight: options.viewportHeight,
+          objectFit: options.objectFit ?? 'contain',
+          region: options.scanRegion ?? DEFAULT_SCAN_REGION,
+          digitalZoom: options.digitalZoom,
+        })
+      : { sx: 0, sy: 0, sw: srcWidth, sh: srcHeight };
+
+  const maxDim = Math.max(960, Math.min(1800, options.maxDimension));
+  // Gently upscale smaller crops (up to 1.85x) so 8pt-10pt text & superscripts gain OCR pixel height
+  const desiredMax = Math.max(1200, maxDim);
+  const rawScale = desiredMax / Math.max(rect.sw, rect.sh);
+  const scale = rect.sw < 960 ? Math.min(1.85, Math.max(1, rawScale)) : Math.min(1, rawScale);
+  const width = Math.max(1, Math.round(rect.sw * scale));
+  const height = Math.max(1, Math.round(rect.sh * scale));
+
+  let snapshotDataUrl: string | undefined;
+  if (options.includeSnapshotDataUrl) {
+    if (!snapCanvas) {
+      snapCanvas = document.createElement('canvas');
+      snapCtx = snapCanvas.getContext('2d');
+    }
+    if (snapCanvas && snapCtx) {
+      if (snapCanvas.width !== width) snapCanvas.width = width;
+      if (snapCanvas.height !== height) snapCanvas.height = height;
+      snapCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+      snapshotDataUrl = snapCanvas.toDataURL('image/jpeg', 0.8);
+    }
+  }
+
+  if (!ocrCanvas) {
+    ocrCanvas = document.createElement('canvas');
+    ocrCtx = ocrCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!ocrCanvas || !ocrCtx) {
+    throw new Error('Canvas 2D context is unavailable.');
+  }
+
+  if (ocrCanvas.width !== width) ocrCanvas.width = width;
+  if (ocrCanvas.height !== height) ocrCanvas.height = height;
+
+  ocrCtx.imageSmoothingEnabled = true;
+  ocrCtx.imageSmoothingQuality = 'high';
+  ocrCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+
+  const imageData = ocrCtx.getImageData(0, 0, width, height);
+  const metrics = preprocessRgbaForOcr(imageData.data, width, height);
+
+  if (!metrics.isBlankFrame) {
+    ocrCtx.putImageData(imageData, 0, 0);
+  }
+
+  return {
+    canvas: ocrCanvas,
+    width,
+    height,
+    isBlankFrame: metrics.isBlankFrame,
+    metrics,
+    meanLuminance: metrics.meanLuminance,
+    contrastStdDev: metrics.contrastStdDev,
+    snapshotDataUrl,
+  };
+}

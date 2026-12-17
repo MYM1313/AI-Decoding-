@@ -1,0 +1,3168 @@
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react';
+import {
+  Camera,
+  CameraOff,
+  Flashlight,
+  Lock,
+  Pause,
+  Play,
+  RefreshCw,
+  ScanLine,
+  Square,
+  SwitchCamera,
+  Unlock,
+  Upload,
+} from 'lucide-react';
+import type {
+  ParsedMcqQuestion,
+  PipelineDiagnostics,
+  PracticeResultRecord,
+  ScannerPipelineStatus,
+  ScannerSettings,
+  ScanRegion,
+  UsageStats,
+} from '../types/study';
+import {
+  captureImageBlobForVision,
+  captureJpegForVision,
+  cropVisionCaptureByFocusBox,
+  isVideoElementReady,
+  releaseFrameProcessorBuffers,
+  sampleLocalRegionExposure,
+  sampleVideoSignature,
+  type VisionJpegCapture,
+} from '../services/vision/frameProcessor';
+import { LocalVisionPipeline } from '../services/vision/localVisionPipeline';
+import {
+  computeSceneDelta,
+  SceneChangeDetector,
+  type FrameThumbSignature,
+} from '../services/vision/sceneChangeDetector';
+import {
+  CAMERA_ZOOM_PRESETS,
+  clampCameraZoom,
+  formatZoomLabel,
+  MAX_CAMERA_ZOOM,
+  MIN_CAMERA_ZOOM,
+  resolveCameraZoomCapabilities,
+  resolveCameraZoomPlan,
+  type CameraZoomCapabilities,
+} from '../services/vision/cameraZoom';
+import {
+  computeSafeExposureCompensation,
+  detectCameraFocusCapabilities,
+  lockCameraFocus,
+  mapViewportPointToCameraPoint,
+  triggerPointAutofocus,
+  unlockCameraFocus,
+  type CameraFocusCapabilities,
+} from '../services/vision/cameraFocus';
+import {
+  assessFrameQualityFromSignature,
+  AutoCameraOptimizer,
+  computeHonestOcrConfidencePercent,
+} from '../services/vision/autoCameraOptimizer';
+import {
+  classifyCameraInitializationError,
+  queryCameraPermissionStatus,
+  resolveCameraStartingCopy,
+  shouldRequestNewCameraStream,
+  type CameraPermissionState,
+} from '../services/vision/cameraPermission';
+import {
+  analyzePracticeQuestionRequest,
+  PracticeApiError,
+} from '../services/api/practiceClient';
+import {
+  areDistinctPracticeQuestions,
+  canTriggerAiAnalysis,
+  computeContentFingerprint,
+  hasOptionSequenceGap,
+} from '../utils/mcqParser';
+import {
+  completeQuestionSession,
+  findCompletedQuestion,
+  loadQuestionSessionState,
+  saveQuestionSessionState,
+} from '../utils/questionSessionStore';
+import { studyIndexedDb } from '../services/storage/indexedDbAdapter';
+import { devLog, devWarn } from '../utils/devLogger';
+import {
+  classifyQuestionComplexity,
+  MISSING_VISUAL_OR_PASSAGE_RE,
+  trySolveDeterministicFastPath,
+} from '../../server/practiceVerifier';
+
+import type { ReceivedStudyContent } from '../types/companion';
+import {
+  buildCompanionVisibilityAlert,
+  CompanionAlertThrottler,
+  type ScannerAlertCategory,
+} from '../utils/companionAlerts';
+
+export type CameraHardwareState =
+  | 'starting'
+  | 'active'
+  | 'stopped'
+  | 'interrupted'
+  | 'permission-denied'
+  | 'unavailable'
+  | 'in-use'
+  | 'unsupported';
+
+interface ContinuousScannerProps {
+  settings: ScannerSettings;
+  usageStats: UsageStats;
+  autoStartCamera?: boolean;
+  externalCancelEpoch?: number;
+  onStatusChange: (status: ScannerPipelineStatus, detail: string) => void;
+  onParsedQuestionChange: (parsed: ParsedMcqQuestion | null) => void;
+  onResultReady: (
+    record: PracticeResultRecord,
+    source: 'live-ai' | 'cached',
+    saveStatus: 'saved' | 'error'
+  ) => void;
+  onCompanionAlert?: (alert: ReceivedStudyContent) => void;
+  onAnalysisError: (message: string) => void;
+  onUsageUpdate: (next: UsageStats) => void;
+  onScanRegionChange: (region: ScanRegion) => void;
+  onDiagnosticsChange?: (patch: Partial<PipelineDiagnostics>) => void;
+  onExit: () => void;
+}
+
+function createRecordId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `scan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function waitForVideoReady(video: HTMLVideoElement, timeoutMs = 4500): Promise<boolean> {
+  if (video.readyState >= 2 && video.videoWidth > 16 && video.videoHeight > 16 && !video.ended) {
+    return true;
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('loadedmetadata', onReady);
+      video.removeEventListener('canplay', onReady);
+      video.removeEventListener('resize', onReady);
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const onReady = () => {
+      if (video.videoWidth > 16 && video.videoHeight > 16) {
+        finish(true);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(video.videoWidth > 0 && video.videoHeight > 0);
+    }, timeoutMs);
+
+    video.addEventListener('loadedmetadata', onReady);
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('canplay', onReady);
+    video.addEventListener('resize', onReady);
+  });
+}
+
+function yieldToNextPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => setTimeout(resolve, 0));
+    } else {
+      setTimeout(resolve, 16);
+    }
+  });
+}
+
+export function ContinuousScanner({
+  settings,
+  usageStats,
+  autoStartCamera = true,
+  externalCancelEpoch = 0,
+  onStatusChange,
+  onParsedQuestionChange,
+  onResultReady,
+  onCompanionAlert,
+  onAnalysisError,
+  onUsageUpdate,
+  onScanRegionChange,
+  onDiagnosticsChange,
+  onExit,
+}: ContinuousScannerProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const viewportContainerRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const ocrPipelineRef = useRef<LocalVisionPipeline | null>(null);
+  const detectorRef = useRef<SceneChangeDetector>(
+    new SceneChangeDetector({
+      changeThreshold: Math.max(0.025, settings.changeSensitivity ?? 0.03),
+      motionThreshold: 0.08,
+      requiredStableSamples: (settings.changeSensitivity ?? 0.03) <= 0.035 ? 1 : 2,
+      maxChangingSamples: (settings.changeSensitivity ?? 0.03) <= 0.035 ? 2 : 4,
+    })
+  );
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const mountedRef = useRef(true);
+  const acquireIdRef = useRef(0);
+  const inFlightAcquireRef = useRef<Promise<void> | null>(null);
+  const activeRequestSeqRef = useRef(0);
+
+  const initialQuestionSession = loadQuestionSessionState();
+  const lastAnsweredFingerprintRef = useRef<string>(
+    initialQuestionSession.activeEntry?.fingerprint ?? ''
+  );
+  const lastAnsweredQuestionRef = useRef<string>(
+    initialQuestionSession.activeEntry?.question ?? ''
+  );
+  const lastAnsweredOptionsRef = useRef<string[]>(
+    initialQuestionSession.activeEntry?.options ?? []
+  );
+  const currentParsedQuestionRef = useRef<ParsedMcqQuestion | null>(null);
+  const autoPickHoldUntilRef = useRef<number>(0);
+  const lastUnreadableAtRef = useRef<number>(0);
+  const alertThrottlerRef = useRef<CompanionAlertThrottler>(new CompanionAlertThrottler(8000));
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const usageRef = useRef<UsageStats>(usageStats);
+  usageRef.current = usageStats;
+
+  const settingsRef = useRef<ScannerSettings>(settings);
+  settingsRef.current = settings;
+
+  useEffect(() => {
+    detectorRef.current.setChangeThreshold(
+      Math.max(0.025, settings.changeSensitivity ?? 0.03)
+    );
+  }, [settings.changeSensitivity]);
+
+  useEffect(() => {
+    if (externalCancelEpoch > 0) {
+      analyzeAbortRef.current?.abort();
+      activeRequestSeqRef.current += 1;
+      isAnalyzingRef.current = false;
+      setIsAnalyzing(false);
+    }
+  }, [externalCancelEpoch]);
+
+  const [cameraState, setCameraState] = useState<CameraHardwareState>('starting');
+  const isLive = cameraState === 'active';
+  const [cameraError, setCameraError] = useState<string>('');
+  const [cameraSettingsSteps, setCameraSettingsSteps] = useState<string[]>([]);
+  const [permissionState, setPermissionState] = useState<CameraPermissionState>('prompt');
+  const permissionStateRef = useRef<CameraPermissionState>('prompt');
+  const permissionGrantedSessionRef = useRef(false);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [videoDimensions, setVideoDimensions] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchEnabled, setTorchEnabled] = useState(false);
+  const [zoomLevel, setZoomLevel] = useState<number>(1.0);
+  const [digitalZoomScale, setDigitalZoomScale] = useState<number>(1.0);
+  const [zoomSourceKind, setZoomSourceKind] = useState<'native' | 'hybrid' | 'digital' | 'multi-lens'>('native');
+  const [isScrubbingZoom, setIsScrubbingZoom] = useState(false);
+  const [zoomCaps, setZoomCaps] = useState<CameraZoomCapabilities>({
+    hasHardwareZoom: false,
+    minZoom: 1,
+    maxZoom: 1,
+    zoomStep: null,
+    supportsHalfXConstraint: false,
+    ultraWideDeviceId: null,
+    primaryBackDeviceId: null,
+    mode: 'single-lens-fallback',
+  });
+  const [isSwitchingZoom, setIsSwitchingZoom] = useState(false);
+  const [zoomNotice, setZoomNotice] = useState<string | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [supportsTapFocus, setSupportsTapFocus] = useState(false);
+  const [focusCapabilities, setFocusCapabilities] = useState<CameraFocusCapabilities>(() =>
+    detectCameraFocusCapabilities(null)
+  );
+  const [isMotionUnstable, setIsMotionUnstable] = useState(false);
+  const [isBlurry, setIsBlurry] = useState(false);
+  const [liveImageQuality, setLiveImageQuality] = useState<number>(0);
+  const [liveOcrConfidence, setLiveOcrConfidence] = useState<number>(0);
+  const [focusNotice, setFocusNotice] = useState<string | null>(null);
+  const [focusState, setFocusState] = useState<{
+    x: number;
+    y: number;
+    phase: 'focusing' | 'locked' | 'auto-settled' | 'unsupported';
+    key: number;
+    modeLabel?: string;
+  } | null>(null);
+  const [isOffline, setIsOffline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false
+  );
+  const [, setOverlayHint] = useState<string>('Auto-scanning · Align question inside box');
+
+  const isAnalyzingRef = useRef(false);
+  const zoomLevelRef = useRef<number>(1.0);
+  zoomLevelRef.current = zoomLevel;
+  const digitalZoomScaleRef = useRef<number>(1.0);
+  digitalZoomScaleRef.current = digitalZoomScale;
+  const zoomCapsRef = useRef<CameraZoomCapabilities>(zoomCaps);
+  zoomCapsRef.current = zoomCaps;
+  const hardwareZoomFailedRef = useRef(false);
+  const pendingHardwareZoomRef = useRef<{ track: MediaStreamTrack; zoom: number } | null>(null);
+  const applyingHardwareZoomRef = useRef(false);
+  const zoomDetectorResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const zoomPresetAnimRafRef = useRef<number | null>(null);
+  const autoOptimizerRef = useRef<AutoCameraOptimizer>(new AutoCameraOptimizer());
+  const liveImageQualityRef = useRef<number>(0);
+  const focusLockedRef = useRef<boolean>(false);
+  focusLockedRef.current = focusState?.phase === 'locked';
+  const primaryBackDeviceIdRef = useRef<string | null>(null);
+  const focusOpSeqRef = useRef(0);
+  const focusFadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPreviewTapRef = useRef<{ x: number; y: number; time: number } | null>(null);
+
+  const updateDiag = useCallback(
+    (patch: Partial<PipelineDiagnostics>) => {
+      onDiagnosticsChange?.(patch);
+    },
+    [onDiagnosticsChange]
+  );
+
+  const emitVisibilityAlert = useCallback(
+    (
+      category: ScannerAlertCategory,
+      title: string,
+      message: string,
+      guidance: string,
+      bypassThrottle = false
+    ) => {
+      if (!onCompanionAlert) return;
+      if (!bypassThrottle && !alertThrottlerRef.current.shouldEmit(category, message)) {
+        return;
+      }
+      onCompanionAlert(
+        buildCompanionVisibilityAlert({
+          category,
+          title,
+          message,
+          guidance,
+        })
+      );
+    },
+    [onCompanionAlert]
+  );
+
+  const acquireWakeLock = useCallback(async () => {
+    try {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      };
+      if (nav.wakeLock && !wakeLockRef.current && document.visibilityState === 'visible') {
+        wakeLockRef.current = await nav.wakeLock.request('screen');
+      }
+    } catch {
+      // Ignore if Wake Lock API is unsupported or denied
+    }
+  }, []);
+
+  const releaseWakeLock = useCallback(() => {
+    const sentinel = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (sentinel) {
+      void sentinel.release().catch(() => undefined);
+    }
+  }, []);
+
+  const getOcrPipeline = useCallback(() => {
+    if (!ocrPipelineRef.current) {
+      ocrPipelineRef.current = new LocalVisionPipeline();
+    }
+    return ocrPipelineRef.current;
+  }, []);
+
+  const clearFocusTimers = useCallback(() => {
+    if (focusFadeTimerRef.current) {
+      clearTimeout(focusFadeTimerRef.current);
+      focusFadeTimerRef.current = null;
+    }
+    if (focusNoticeTimerRef.current) {
+      clearTimeout(focusNoticeTimerRef.current);
+      focusNoticeTimerRef.current = null;
+    }
+  }, []);
+
+  const showTransientFocusNotice = useCallback(
+    (msg: string, durationMs = 2600) => {
+      if (focusNoticeTimerRef.current) {
+        clearTimeout(focusNoticeTimerRef.current);
+      }
+      setFocusNotice(msg);
+      focusNoticeTimerRef.current = setTimeout(() => {
+        focusNoticeTimerRef.current = null;
+        if (mountedRef.current) setFocusNotice(null);
+      }, durationMs);
+    },
+    []
+  );
+
+  const stopTracks = useCallback(() => {
+    acquireIdRef.current += 1;
+    inFlightAcquireRef.current = null;
+    focusOpSeqRef.current += 1;
+    clearFocusTimers();
+    if (zoomPresetAnimRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(zoomPresetAnimRafRef.current);
+      zoomPresetAnimRafRef.current = null;
+    }
+    if (zoomDetectorResetTimerRef.current) {
+      clearTimeout(zoomDetectorResetTimerRef.current);
+      zoomDetectorResetTimerRef.current = null;
+    }
+    pendingHardwareZoomRef.current = null;
+    hardwareZoomFailedRef.current = false;
+    autoOptimizerRef.current.resetAll();
+    liveImageQualityRef.current = 0;
+    lastPreviewTapRef.current = null;
+    setFocusState(null);
+    setFocusNotice(null);
+    setLiveImageQuality(0);
+    setLiveOcrConfidence(0);
+    setSupportsTapFocus(false);
+    setFocusCapabilities(detectCameraFocusCapabilities(null));
+    setTorchSupported(false);
+    setTorchEnabled(false);
+    setZoomNotice(null);
+    setDigitalZoomScale(1.0);
+    digitalZoomScaleRef.current = 1.0;
+    setVideoDimensions({ w: 0, h: 0 });
+    releaseWakeLock();
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      }
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    updateDiag({ videoResolution: 'none' });
+  }, [clearFocusTimers, releaseWakeLock, updateDiag]);
+
+  const processRecognizedQuestion = useCallback(
+    async (params: {
+      parsed: ParsedMcqQuestion | null;
+      visionCapture: VisionJpegCapture | null;
+      triggerSource: 'auto-pick' | 'manual' | 'upload';
+      ocrDurationMs?: number;
+      captureSignature?: FrameThumbSignature | null;
+    }) => {
+      const { parsed, visionCapture, triggerSource, ocrDurationMs, captureSignature } = params;
+
+      if (!mountedRef.current) return;
+
+      if (parsed) {
+        currentParsedQuestionRef.current = parsed;
+        startTransition(() => {
+          onParsedQuestionChange(parsed);
+        });
+        updateDiag({
+          lastOcrConfidence: Math.round(parsed.confidence * 100),
+          lastOcrDurationMs: ocrDurationMs ?? null,
+        });
+      }
+
+      const refreshSceneLock = () => {
+        const v = videoRef.current;
+        const liveSig =
+          v && isVideoElementReady(v)
+            ? sampleVideoSignature(
+                v,
+                settingsRef.current.scanRegion,
+                'cover',
+                digitalZoomScaleRef.current
+              )
+            : null;
+        const lockSig = captureSignature ?? liveSig;
+        if (lockSig && !lockSig.isBlank) {
+          // Always lock the frame signature that was actually analyzed rather than
+          // whatever newer question the user moved to during OCR/AI latency.
+          detectorRef.current.markCaptured(lockSig);
+          const sens = settingsRef.current.changeSensitivity ?? 0.03;
+          if (
+            captureSignature &&
+            liveSig &&
+            !liveSig.isBlank &&
+            computeSceneDelta(captureSignature, liveSig) >= sens
+          ) {
+            currentParsedQuestionRef.current = null;
+          }
+        }
+      };
+
+      const isAlreadyAnsweredContent = (
+        fp: string | undefined,
+        question: string,
+        options: string[]
+      ): boolean => {
+        if (lastAnsweredQuestionRef.current || lastAnsweredFingerprintRef.current) {
+          const sameAsInMemory = !areDistinctPracticeQuestions(
+            {
+              fingerprint: lastAnsweredFingerprintRef.current,
+              question: lastAnsweredQuestionRef.current,
+              options: lastAnsweredOptionsRef.current,
+            },
+            {
+              fingerprint: fp,
+              question,
+              options,
+            }
+          );
+          if (sameAsInMemory) return true;
+        }
+        const persisted = loadQuestionSessionState();
+        return findCompletedQuestion(persisted, { fingerprint: fp, question, options }) !== null;
+      };
+
+      const recordAnsweredLock = (fp: string, question: string, options: string[]) => {
+        lastAnsweredFingerprintRef.current = fp;
+        lastAnsweredQuestionRef.current = question;
+        lastAnsweredOptionsRef.current = options;
+      };
+
+      const handleCompletedDuplicate = (
+        matchedEntry: NonNullable<ReturnType<typeof findCompletedQuestion>>['entry'],
+        activeFingerprint: string | null
+      ) => {
+        recordAnsweredLock(matchedEntry.fingerprint, matchedEntry.question, matchedEntry.options);
+        lastUnreadableAtRef.current = 0;
+        alertThrottlerRef.current.markResultSynced();
+        refreshSceneLock();
+
+        if (activeFingerprint === matchedEntry.fingerprint) {
+          onStatusChange(
+            'locked-waiting-next',
+            'Already completed — move to next question when ready'
+          );
+          setOverlayHint('Answered · Move to next question');
+          return;
+        }
+
+        const outcome = completeQuestionSession(
+          loadQuestionSessionState(),
+          matchedEntry.result
+        );
+        saveQuestionSessionState(outcome.state);
+        onStatusChange(
+          'locked-waiting-next',
+          'Restored completed answer (0 AI tokens used)'
+        );
+        setOverlayHint('Completed · Move to next question');
+        onResultReady(outcome.preservedResult, 'cached', 'saved');
+      };
+
+      const currentSettings = settingsRef.current;
+      const mode = currentSettings.analysisMode ?? 'smart-hybrid';
+
+      // Persistent completed-question check BEFORE cache/AI calls:
+      // ignores minor OCR variations & formatting differences, never resets timer
+      if (parsed?.isValidPracticeQuestion) {
+        const persisted = loadQuestionSessionState();
+        const completedMatch = findCompletedQuestion(persisted, {
+          fingerprint: parsed.fingerprint,
+          question: parsed.question,
+          options: parsed.options,
+        });
+        if (completedMatch) {
+          handleCompletedDuplicate(completedMatch.entry, persisted.activeFingerprint);
+          return;
+        }
+
+        if (
+          triggerSource === 'auto-pick' &&
+          isAlreadyAnsweredContent(parsed.fingerprint, parsed.question, parsed.options)
+        ) {
+          refreshSceneLock();
+          onStatusChange('locked-waiting-next', 'Already answered — move to next question');
+          setOverlayHint('Answered · Move to next question');
+          return;
+        }
+      }
+
+      // Check local IndexedDB deduplication cache if OCR gave a valid candidate
+      if (parsed?.isValidPracticeQuestion && parsed.fingerprint) {
+        try {
+          const cached = await studyIndexedDb.getCachedResult(parsed.fingerprint);
+          if (!mountedRef.current) return;
+          if (cached) {
+            const persisted = loadQuestionSessionState();
+            const isSameAsActive =
+              persisted.activeFingerprint === cached.fingerprint ||
+              (triggerSource === 'auto-pick' &&
+                isAlreadyAnsweredContent(parsed.fingerprint, cached.question, cached.options));
+            const outcome = completeQuestionSession(persisted, cached);
+            saveQuestionSessionState(outcome.state);
+            recordAnsweredLock(
+              outcome.entry.fingerprint,
+              outcome.entry.question,
+              outcome.entry.options
+            );
+            lastUnreadableAtRef.current = 0;
+            alertThrottlerRef.current.markResultSynced();
+            refreshSceneLock();
+            if (isSameAsActive && !outcome.isNewQuestion) {
+              onStatusChange('locked-waiting-next', 'Already answered — move to next question');
+              setOverlayHint('Answered · Move to next question');
+              return;
+            }
+            const nextUsage: UsageStats = {
+              ...usageRef.current,
+              totalCachedHits: usageRef.current.totalCachedHits + 1,
+            };
+            onUsageUpdate(nextUsage);
+            onStatusChange('locked-waiting-next', 'Loaded cached answer (0 AI tokens used)');
+            setOverlayHint('Cached answer · Move to next question');
+            onResultReady(outcome.preservedResult, 'cached', 'saved');
+            return;
+          }
+        } catch {
+          // Proceed normally if cache lookup fails
+        }
+      }
+
+      if (navigator.onLine === false) {
+        const offlineMsg =
+          'Device is offline. Local OCR preview remains available; reconnect to resume AI answers.';
+        onStatusChange('offline', offlineMsg);
+        setOverlayHint('Offline · Local OCR only');
+        emitVisibilityAlert(
+          'offline',
+          'Main Device Offline',
+          offlineMsg,
+          'Auto-scanning will resume automatically as soon as internet connectivity returns.'
+        );
+        return;
+      }
+
+      const effectiveMinOcrConfidence = currentSettings.minOcrConfidence ?? 0.3;
+      const smartHybridTextThreshold = Math.max(effectiveMinOcrConfidence, 0.72);
+      const hasGapInOptions = parsed ? hasOptionSequenceGap(parsed.options) : false;
+      const combinedOcrCheckText = parsed ? [parsed.question, ...parsed.options].join(' ') : '';
+      const hasRiskyVisualMath = Boolean(
+        parsed &&
+          /[∫∑∏∂∇]|d\s*\/\s*d[a-z]|\[\[|\blog_|\b[a-z]\d+\b|\d+\s+\d+\/\d+|[√∛∜^_≤≥≠≈⁰-⁹₀-₉]/i.test(
+            combinedOcrCheckText
+          )
+      );
+
+      // Instant (<1ms) verified deterministic fast-path for clean, crisp math/logic scans
+      const canAttemptInstantLocalSolve = Boolean(
+        mode !== 'vision-fallback' &&
+          parsed?.isValidPracticeQuestion &&
+          !parsed.isUncertain &&
+          !parsed.isIncomplete &&
+          !hasGapInOptions &&
+          !hasRiskyVisualMath &&
+          ((parsed.options.length >= 2 && parsed.confidence >= 0.80) ||
+            (parsed.options.length === 0 && parsed.confidence >= 0.88))
+      );
+
+      if (canAttemptInstantLocalSolve && parsed) {
+        const instantStart = performance.now();
+        const instantSolved = trySolveDeterministicFastPath({
+          question: parsed.question,
+          options: parsed.options,
+          recognizedText: parsed.rawText,
+          ocrConfidence: parsed.confidence,
+          hasImage: false,
+        });
+        if (instantSolved) {
+          const instantDurationMs = Math.max(1, Math.round(performance.now() - instantStart));
+          const fingerprint =
+            parsed.fingerprint ||
+            computeContentFingerprint(instantSolved.question, instantSolved.options);
+
+          lastUnreadableAtRef.current = 0;
+          alertThrottlerRef.current.markResultSynced();
+
+          const existingCompleted = findCompletedQuestion(loadQuestionSessionState(), {
+            fingerprint,
+            question: instantSolved.question,
+            options: instantSolved.options,
+          });
+          if (existingCompleted) {
+            handleCompletedDuplicate(
+              existingCompleted.entry,
+              loadQuestionSessionState().activeFingerprint
+            );
+            return;
+          }
+
+          const record: PracticeResultRecord = {
+            id: createRecordId(),
+            fingerprint,
+            question: instantSolved.question,
+            recognizedText: parsed.rawText,
+            ocrConfidence: parsed.confidence,
+            sourceMode: 'ocr-text',
+            options: instantSolved.options,
+            correctOption: instantSolved.correctOption,
+            answer: instantSolved.answer,
+            explanation: instantSolved.explanation,
+            confidence: instantSolved.confidence,
+            ambiguity: undefined,
+            isIncomplete: false,
+            verification: instantSolved.verification,
+            processingDurationMs: instantDurationMs,
+            timestamp: new Date().toISOString(),
+            savedImageDataUrl:
+              currentSettings.retainImagesOnRequest && visionCapture
+                ? visionCapture.dataUrl
+                : undefined,
+          };
+
+          const sessionOutcome = completeQuestionSession(loadQuestionSessionState(), record);
+          saveQuestionSessionState(sessionOutcome.state);
+          const finalRecord = sessionOutcome.preservedResult;
+
+          recordAnsweredLock(finalRecord.fingerprint, finalRecord.question, finalRecord.options);
+          updateDiag({
+            lastApiDurationMs: instantDurationMs,
+            lastApiStatus: 'INSTANT VERIFIED',
+          });
+
+          let saveStatus: 'saved' | 'error' = 'saved';
+          if (sessionOutcome.isNewQuestion) {
+            try {
+              await studyIndexedDb.cacheResult(finalRecord);
+              await studyIndexedDb.saveHistoryItem(finalRecord);
+            } catch {
+              saveStatus = 'error';
+            }
+          }
+
+          refreshSceneLock();
+          onStatusChange(
+            'locked-waiting-next',
+            'Instant verified answer — move to next question when ready'
+          );
+          setOverlayHint('Verified instantly · Move to next');
+          onResultReady(finalRecord, sessionOutcome.isNewQuestion ? 'live-ai' : 'cached', saveStatus);
+          return;
+        }
+      }
+
+      // Send text-only when OCR is genuinely high confidence and free of visual math/diagram risks;
+      // distinguish real math operators/formulas from plain English hyphens ("non-metal") or "True/False".
+      const textWithoutRanges = combinedOcrCheckText.replace(
+        /\b(?:1\d{3}|20\d{2})\s*[-–]\s*(?:1\d{3}|20\d{2}|\d{2})\b/g,
+        ' '
+      );
+      const hasMathOperatorsOrSymbols = Boolean(
+        parsed &&
+          (/\d\s*[+*/^×÷=<>≤≥≠≈]\s*[\d(a-z\-]/i.test(textWithoutRanges) ||
+            /\d\s+[-−]\s+[\d(a-z]/i.test(textWithoutRanges) ||
+            /(?:^|[\s(=+\-*/])[-−]\s*\d/.test(textWithoutRanges) ||
+            /[a-z]\s*[=^_<>≤≥≠]\s*[\da-z(\-]/i.test(textWithoutRanges) ||
+            /[√∛∜∫∑∏∂∇±≤≥≠≈⁰-⁹₀-₉_½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒<>]/.test(textWithoutRanges) ||
+            /\d\s*\/\s*\d/.test(textWithoutRanges) ||
+            /\b[a-z]\d+\b/i.test(textWithoutRanges))
+      );
+      const referencesVisualOrMissingContext = Boolean(
+        parsed && MISSING_VISUAL_OR_PASSAGE_RE.test(combinedOcrCheckText)
+      );
+      const rawNonEmptyLines = parsed
+        ? parsed.rawText
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+        : [];
+      const hasUnparsedChoiceLines = Boolean(
+        parsed &&
+          parsed.options.length === 0 &&
+          rawNonEmptyLines.length >= 4 &&
+          rawNonEmptyLines.slice(1).filter((l) => l.length <= 75).length >= 3
+      );
+      const ocrIsCleanAndHighConf = Boolean(
+        parsed?.isValidPracticeQuestion &&
+          !parsed.isUncertain &&
+          !parsed.isIncomplete &&
+          !hasGapInOptions &&
+          !hasMathOperatorsOrSymbols &&
+          !referencesVisualOrMissingContext &&
+          !hasUnparsedChoiceLines &&
+          ((parsed.options.length >= 2 && parsed.confidence >= smartHybridTextThreshold) ||
+            (parsed.options.length === 0 &&
+              parsed.confidence >= Math.max(smartHybridTextThreshold, 0.80)))
+      );
+
+      let useTextOnly = false;
+      if (mode === 'text-only') {
+        if (!parsed?.isValidPracticeQuestion) {
+          const detail =
+            parsed?.validationError ||
+            'Your question is not clearly readable in Text-Only mode. Adjust the scan box, switch to Smart Hybrid, or move to the next question.';
+          if (triggerSource === 'auto-pick') {
+            autoPickHoldUntilRef.current = Date.now() + 1800;
+            detectorRef.current.reset();
+          }
+          onStatusChange('no-question-in-view', detail);
+          setOverlayHint('Align question cleanly inside box');
+          emitVisibilityAlert(
+            'text-mode-unreadable',
+            'Question Text Not Clear Enough',
+            'Your question is not visible cleanly in Text-Only mode. Move to the next question or adjust the scan box.',
+            detail,
+            triggerSource !== 'auto-pick'
+          );
+          return;
+        }
+        useTextOnly = true;
+      } else if (mode === 'smart-hybrid') {
+        // Smart-hybrid uses text-only when OCR is pristine, high-confidence, and free of visual math/symbols/diagrams;
+        // when math operators, subscripts, or diagrams exist, it routes with high-res cropped pixels to AI Vision
+        useTextOnly =
+          (ocrIsCleanAndHighConf && !hasRiskyVisualMath && !hasMathOperatorsOrSymbols) ||
+          !visionCapture?.base64;
+      } else if (mode === 'vision-fallback') {
+        useTextOnly =
+          !visionCapture?.base64 && Boolean(parsed?.isValidPracticeQuestion && parsed.question?.trim());
+      }
+
+      const isLocallyUnreadable =
+        !useTextOnly &&
+        (!visionCapture ||
+          visionCapture.isBlankFrame ||
+          !visionCapture.base64 ||
+          (triggerSource === 'auto-pick' &&
+            visionCapture.visibilityStatus === 'fog-or-severe-blur' &&
+            !(parsed?.isValidPracticeQuestion && parsed.confidence >= 0.70)));
+
+      if (isLocallyUnreadable) {
+        const vis = visionCapture?.visibilityStatus ?? 'blank';
+        let category: ScannerAlertCategory = 'blank-or-dark';
+        let title = 'No Question Visible in Scan Box';
+        let message =
+          'Your question is not visible. Align the question inside the scan box or move to the next question.';
+        let guidance =
+          'The scan area appears blank or lacks readable question text.';
+
+        if (vis === 'fog-or-severe-blur') {
+          category = 'lens-fog-or-blur';
+          title = 'Camera Lens Fogged or Heavily Blurred';
+          message =
+            'Your question is not visible due to camera fog or heavy blur. Wipe the lens, focus, or move to the next question.';
+          guidance =
+            'Detected severe blur or lens haze across the scan region. Adjust distance or clear the lens.';
+        } else if (vis === 'dark') {
+          category = 'blank-or-dark';
+          title = 'Camera Covered or Too Dark';
+          message =
+            'Your question is not visible because the frame is covered or too dark. Improve lighting or turn on the flashlight.';
+          guidance =
+            'Frame brightness is near zero. Uncover the camera lens or add light.';
+        } else if (vis === 'glare') {
+          category = 'glare';
+          title = 'Heavy Glare or Overexposed Screen';
+          message =
+            'Your question is not visible due to bright glare or blank exposure. Tilt the camera slightly or move to the next question.';
+          guidance = 'Strong white glare is washing out the text inside the scan box.';
+        }
+
+        if (triggerSource === 'auto-pick') {
+          autoPickHoldUntilRef.current = Date.now() + 2000;
+          detectorRef.current.reset();
+        }
+        onStatusChange('no-question-in-view', message);
+        setOverlayHint(title);
+        emitVisibilityAlert(
+          category,
+          title,
+          message,
+          guidance,
+          triggerSource !== 'auto-pick'
+        );
+        return;
+      }
+
+      if (visionCapture) {
+        updateDiag({ lastCaptureSizeKb: visionCapture.sizeKb });
+      }
+
+      const nowMs = Date.now();
+      const gate = canTriggerAiAnalysis({
+        nowMs,
+        lastRequestMs: usageRef.current.lastRequestTimestamp,
+        cooldownMs: currentSettings.cooldownMs,
+        sessionUsed: usageRef.current.sessionRequests,
+        maxSessionRequests: currentSettings.maxRequestsPerSession,
+      });
+
+      if (!gate.allowed) {
+        if (gate.reason === 'limit-reached') {
+          onStatusChange(
+            'limit-reached',
+            `Session cap reached (${currentSettings.maxRequestsPerSession} AI calls). Adjust in Settings.`
+          );
+          setOverlayHint('Session limit reached');
+          return;
+        }
+        if (triggerSource === 'auto-pick') {
+          const waitSec = Math.max(1, Math.ceil((gate.waitMs ?? 250) / 1000));
+          onStatusChange('throttled', `Cooldown active (${waitSec}s remaining)`);
+          setOverlayHint(`Ready shortly...`);
+          return;
+        }
+      }
+
+      // Guard against concurrent overlapping requests overwriting newer state
+      analyzeAbortRef.current?.abort();
+      const controller = new AbortController();
+      analyzeAbortRef.current = controller;
+      const reqSeq = ++activeRequestSeqRef.current;
+
+      isAnalyzingRef.current = true;
+      setIsAnalyzing(true);
+      onStatusChange(
+        'processing-question',
+        useTextOnly
+          ? 'Sending compact OCR text to AI...'
+          : 'Solving cropped question region with AI Vision...'
+      );
+      setOverlayHint(useTextOnly ? 'Solving OCR text...' : 'Solving cropped image...');
+
+      const isMulti = (parsed?.completeQuestions?.length ?? 0) >= 2;
+      const isSimpleText =
+        useTextOnly &&
+        !isMulti &&
+        Boolean(parsed) &&
+        classifyQuestionComplexity(parsed!.question, parsed!.options) === 'simple';
+      const inputChars =
+        (parsed?.question.length ?? 0) + (parsed?.options.join(' ').length ?? 0);
+      const minNeededForInput = inputChars > 0 ? Math.ceil(inputChars / 2.2) + 260 : 320;
+      const effectiveTokenBudget = isMulti
+        ? Math.max(currentSettings.maxOutputTokens ?? 500, minNeededForInput, 900)
+        : isSimpleText && inputChars <= 160
+          ? Math.min(currentSettings.maxOutputTokens ?? 500, 320)
+          : Math.max(currentSettings.maxOutputTokens ?? 500, minNeededForInput, 520);
+      let usedMode: 'ocr-text' | 'vision-crop' = useTextOnly ? 'ocr-text' : 'vision-crop';
+
+      try {
+        const canFallbackToVision = Boolean(
+          visionCapture && !visionCapture.isBlankFrame && visionCapture.base64
+        );
+
+        let apiRes;
+        try {
+          apiRes = await analyzePracticeQuestionRequest(
+            useTextOnly && parsed
+              ? {
+                  question: parsed.question,
+                  options: parsed.options,
+                  recognizedText: parsed.rawText,
+                  ocrConfidence: parsed.confidence,
+                  maxOutputTokens: effectiveTokenBudget,
+                }
+              : {
+                  imageBase64: visionCapture!.base64,
+                  mimeType: visionCapture!.mimeType,
+                  question: parsed?.question || undefined,
+                  options: parsed?.options?.length ? parsed.options : undefined,
+                  recognizedText: parsed?.rawText || undefined,
+                  ocrConfidence: parsed?.confidence,
+                  maxOutputTokens: effectiveTokenBudget,
+                },
+            { signal: controller.signal }
+          );
+        } catch (primaryErr: unknown) {
+          if (primaryErr instanceof DOMException && primaryErr.name === 'AbortError') {
+            throw primaryErr;
+          }
+          const isTruncatedOrMalformed =
+            primaryErr instanceof PracticeApiError &&
+            primaryErr.code !== 'TIMEOUT' &&
+            primaryErr.code !== 'QUOTA_EXCEEDED' &&
+            (/truncated|unexpected analysis format|malformed/i.test(primaryErr.message) ||
+              primaryErr.code === 'INVALID_RESPONSE');
+
+          const shouldSkipVisionFallback =
+            primaryErr instanceof PracticeApiError &&
+            (primaryErr.code === 'QUOTA_EXCEEDED' ||
+              primaryErr.code === 'NETWORK_ERROR' ||
+              primaryErr.code === 'TIMEOUT' ||
+              (primaryErr.status !== undefined &&
+                primaryErr.status !== 422 &&
+                primaryErr.code !== 'INVALID_RESPONSE'));
+
+          if (isTruncatedOrMalformed && effectiveTokenBudget < 1200) {
+            const boostedBudget = Math.min(1600, Math.max(effectiveTokenBudget * 2, 1100));
+            devWarn('auto-recover-token-boost', {
+              mode: usedMode,
+              prevBudget: effectiveTokenBudget,
+              boostedBudget,
+            });
+            apiRes = await analyzePracticeQuestionRequest(
+              useTextOnly && parsed
+                ? {
+                    question: parsed.question,
+                    options: parsed.options,
+                    recognizedText: parsed.rawText,
+                    ocrConfidence: parsed.confidence,
+                    maxOutputTokens: boostedBudget,
+                  }
+                : {
+                    imageBase64: visionCapture!.base64,
+                    mimeType: visionCapture!.mimeType,
+                    question: parsed?.question || undefined,
+                    options: parsed?.options?.length ? parsed.options : undefined,
+                    recognizedText: parsed?.rawText || undefined,
+                    ocrConfidence: parsed?.confidence,
+                    maxOutputTokens: boostedBudget,
+                  },
+              { signal: controller.signal }
+            );
+          } else if (!shouldSkipVisionFallback && useTextOnly && canFallbackToVision) {
+            devWarn('auto-recover-ocr-to-vision', {
+              reason: primaryErr instanceof Error ? primaryErr.message : 'primary OCR text failed',
+            });
+            onStatusChange('processing-question', 'Refining with cropped Vision AI...');
+            setOverlayHint('Auto-refining with Vision...');
+            usedMode = 'vision-crop';
+            apiRes = await analyzePracticeQuestionRequest(
+              {
+                imageBase64: visionCapture!.base64,
+                mimeType: visionCapture!.mimeType,
+                question: parsed?.question || undefined,
+                options: parsed?.options?.length ? parsed.options : undefined,
+                recognizedText: parsed?.rawText || undefined,
+                ocrConfidence: parsed?.confidence,
+                maxOutputTokens: Math.max(effectiveTokenBudget, 900),
+              },
+              { signal: controller.signal }
+            );
+          } else {
+            throw primaryErr;
+          }
+        }
+
+        // If OCR-text call returned no question (or marked incomplete in smart-hybrid) while a cropped image is ready, auto-retry Vision once
+        if (
+          useTextOnly &&
+          usedMode === 'ocr-text' &&
+          (!apiRes.data.hasQuestion ||
+            !apiRes.data.question ||
+            (mode === 'smart-hybrid' && apiRes.data.isIncomplete)) &&
+          canFallbackToVision
+        ) {
+          onStatusChange('processing-question', 'Verifying cropped image with Vision AI...');
+          usedMode = 'vision-crop';
+          apiRes = await analyzePracticeQuestionRequest(
+            {
+              imageBase64: visionCapture!.base64,
+              mimeType: visionCapture!.mimeType,
+              question: parsed?.question || undefined,
+              options: parsed?.options?.length ? parsed.options : undefined,
+              recognizedText: parsed?.rawText || undefined,
+              ocrConfidence: parsed?.confidence,
+              maxOutputTokens: Math.max(effectiveTokenBudget, 780),
+            },
+            { signal: controller.signal }
+          );
+        }
+
+        if (!mountedRef.current || reqSeq !== activeRequestSeqRef.current) return;
+
+        const nextUsage: UsageStats = {
+          ...usageRef.current,
+          sessionRequests: usageRef.current.sessionRequests + 1,
+          lastRequestTimestamp: Date.now(),
+        };
+        onUsageUpdate(nextUsage);
+
+        updateDiag({
+          lastApiDurationMs: apiRes.durationMs,
+          lastApiStatus: '200 OK',
+        });
+
+        if (!apiRes.data.hasQuestion || !apiRes.data.question) {
+          const unreadableMessage =
+            apiRes.data.answer?.trim() ||
+            'Your question is not visible. Please move to the next question.';
+          const unreadableGuidance =
+            apiRes.data.explanation?.trim() ||
+            'The question could not be read due to heavy blur, camera fog, lighting, or framing. Adjust the camera/scan box or move to the next question.';
+          lastUnreadableAtRef.current = Date.now();
+          autoPickHoldUntilRef.current = Date.now() + 2600;
+          onStatusChange('no-question-in-view', unreadableMessage);
+          setOverlayHint('Not visible · Adjust box or move to next');
+          emitVisibilityAlert(
+            'unreadable-question',
+            'Question Not Visible',
+            unreadableMessage,
+            unreadableGuidance,
+            triggerSource !== 'auto-pick'
+          );
+          return;
+        }
+
+        lastUnreadableAtRef.current = 0;
+        alertThrottlerRef.current.markResultSynced();
+
+        const fingerprint =
+          apiRes.fingerprint ||
+          computeContentFingerprint(apiRes.data.question, apiRes.data.options);
+
+        // Preserve honest OCR uncertainty/missing-text metadata alongside AI result
+        const combinedAmbiguity = [
+          apiRes.data.ambiguity,
+          ...(parsed?.uncertaintyReasons ?? []),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+
+        const isUncertain =
+          apiRes.data.isIncomplete ||
+          Boolean(apiRes.data.ambiguity) ||
+          Boolean(parsed?.isIncomplete);
+
+        onParsedQuestionChange({
+          rawText:
+            parsed?.rawText || [apiRes.data.question, ...apiRes.data.options].join('\n'),
+          normalizedText: apiRes.data.question.toLowerCase(),
+          question: apiRes.data.question,
+          options: apiRes.data.options,
+          confidence: parsed?.confidence ?? apiRes.data.confidence,
+          isValidPracticeQuestion: true,
+          isUncertain,
+          isIncomplete: apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete),
+          uncertaintyReasons: combinedAmbiguity ? [combinedAmbiguity] : [],
+          fingerprint,
+        });
+
+        const existingPostAi = findCompletedQuestion(loadQuestionSessionState(), {
+          fingerprint,
+          question: apiRes.data.question,
+          options: apiRes.data.options,
+        });
+        if (existingPostAi) {
+          handleCompletedDuplicate(
+            existingPostAi.entry,
+            loadQuestionSessionState().activeFingerprint
+          );
+          return;
+        }
+
+        const isSameAsLast =
+          triggerSource === 'auto-pick' &&
+          isAlreadyAnsweredContent(fingerprint, apiRes.data.question, apiRes.data.options);
+
+        if (isSameAsLast) {
+          refreshSceneLock();
+          onStatusChange(
+            'locked-waiting-next',
+            'Answered — move to next question when ready'
+          );
+          setOverlayHint('Answered · Move to next question');
+          return;
+        }
+
+        const rawRecord: PracticeResultRecord = {
+          id: createRecordId(),
+          fingerprint,
+          question: apiRes.data.question,
+          recognizedText: parsed?.rawText,
+          ocrConfidence: parsed?.confidence,
+          sourceMode: usedMode,
+          options: apiRes.data.options,
+          correctOption: apiRes.data.correctOption,
+          answer: apiRes.data.answer,
+          explanation: apiRes.data.explanation,
+          confidence: apiRes.data.confidence,
+          ambiguity: combinedAmbiguity || undefined,
+          isIncomplete: apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete),
+          items: apiRes.data.items,
+          verification: apiRes.data.verification,
+          processingDurationMs: apiRes.durationMs,
+          timestamp: new Date().toISOString(),
+          savedImageDataUrl:
+            currentSettings.retainImagesOnRequest && visionCapture
+              ? visionCapture.dataUrl
+              : undefined,
+        };
+
+        const sessionOutcome = completeQuestionSession(loadQuestionSessionState(), rawRecord);
+        saveQuestionSessionState(sessionOutcome.state);
+        const record = sessionOutcome.preservedResult;
+
+        recordAnsweredLock(record.fingerprint, record.question, record.options);
+
+        let saveStatus: 'saved' | 'error' = 'saved';
+        if (sessionOutcome.isNewQuestion) {
+          try {
+            await studyIndexedDb.cacheResult(record);
+            await studyIndexedDb.saveHistoryItem(record);
+          } catch {
+            saveStatus = 'error';
+          }
+        }
+
+        refreshSceneLock();
+        onStatusChange(
+          'locked-waiting-next',
+          'Answered — move to next question when ready'
+        );
+        setOverlayHint('Answered · Move to next question');
+        onResultReady(record, sessionOutcome.isNewQuestion ? 'live-ai' : 'cached', saveStatus);
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (mountedRef.current && reqSeq === activeRequestSeqRef.current) {
+            onStatusChange('paused', 'Analysis cancelled');
+          }
+          return;
+        }
+        if (reqSeq !== activeRequestSeqRef.current) {
+          return;
+        }
+        if (err instanceof PracticeApiError) {
+          updateDiag({ lastApiStatus: `${err.code}${err.status ? ` (${err.status})` : ''}` });
+          if (err.code === 'NETWORK_ERROR') {
+            onStatusChange('network-error', err.message);
+            autoPickHoldUntilRef.current = Date.now() + 3500;
+            detectorRef.current.reset();
+          } else if (err.code === 'QUOTA_EXCEEDED') {
+            const backoffMs = err.retryAfterMs ?? 8000;
+            onStatusChange('quota-exceeded', err.message);
+            autoPickHoldUntilRef.current = Date.now() + backoffMs;
+          } else if (err.code === 'TIMEOUT') {
+            onStatusChange('error', err.message);
+            autoPickHoldUntilRef.current = Date.now() + 10000;
+            detectorRef.current.reset();
+          } else {
+            onStatusChange('error', err.message);
+            autoPickHoldUntilRef.current = Date.now() + 3000;
+            detectorRef.current.reset();
+          }
+          onAnalysisError(err.message);
+          emitVisibilityAlert(
+            'network-or-api',
+            err.code === 'QUOTA_EXCEEDED'
+              ? 'AI Rate Limit Reached — Auto-Cooling Down'
+              : err.code === 'TIMEOUT'
+                ? 'AI Request Timed Out'
+                : 'Temporary AI / Network Issue',
+            err.message,
+            err.code === 'TIMEOUT'
+              ? 'Use Retry Analysis or Review / Edit to submit question text directly.'
+              : 'Scanning continues automatically and will retry shortly without manual restart.',
+            triggerSource !== 'auto-pick'
+          );
+          setOverlayHint(
+            err.code === 'TIMEOUT'
+              ? 'Timed out · Hold steady or retry'
+              : 'Auto-retrying · Hold steady over question'
+          );
+        } else {
+          const message = err instanceof Error ? err.message : 'Failed to analyze question.';
+          updateDiag({ lastApiStatus: 'ERROR' });
+          onStatusChange('error', message);
+          onAnalysisError(message);
+          autoPickHoldUntilRef.current = Date.now() + 3000;
+          detectorRef.current.reset();
+          emitVisibilityAlert(
+            'network-or-api',
+            'Temporary Processing Delay',
+            message,
+            'Scanning continues automatically and will retry on the next frame.',
+            triggerSource !== 'auto-pick'
+          );
+          setOverlayHint('Auto-retrying · Hold steady over question');
+        }
+      } finally {
+        if (reqSeq === activeRequestSeqRef.current) {
+          isAnalyzingRef.current = false;
+          if (mountedRef.current) {
+            setIsAnalyzing(false);
+          }
+        }
+      }
+    },
+    [
+      emitVisibilityAlert,
+      onAnalysisError,
+      onParsedQuestionChange,
+      onResultReady,
+      onStatusChange,
+      onUsageUpdate,
+      updateDiag,
+    ]
+  );
+
+  const runLiveFrameCapturePipeline = useCallback(
+    async (
+      video: HTMLVideoElement,
+      triggerSource: 'auto-pick' | 'manual',
+      initialSignature?: FrameThumbSignature | null
+    ) => {
+      if (!isVideoElementReady(video) || isAnalyzingRef.current) return;
+
+      const currentSettings = settingsRef.current;
+      const mode = currentSettings.analysisMode ?? 'smart-hybrid';
+
+      // Snapshot the frame signature synchronously alongside captureJpegForVision so async
+      // OCR/AI latency never locks a newer question that enters the frame mid-request.
+      const captureSignature =
+        initialSignature ??
+        sampleVideoSignature(
+          video,
+          currentSettings.scanRegion,
+          'cover',
+          digitalZoomScaleRef.current
+        );
+
+      // Capture cropped JPEG synchronously before async OCR so the exact frame matches
+      let visionCapture: VisionJpegCapture | null = null;
+      const visionMaxDim = Math.min(currentSettings.imageMaxDimension, 1280);
+      const ocrMaxDim = Math.max(
+        1280,
+        Math.min(1600, currentSettings.imageMaxDimension >= 1024 ? 1440 : 1280)
+      );
+      try {
+        visionCapture = captureJpegForVision(
+          video,
+          video.videoWidth,
+          video.videoHeight,
+          visionMaxDim,
+          0.85,
+          {
+            scanRegion: currentSettings.scanRegion,
+            objectFit: 'cover',
+            viewportWidth: video.clientWidth,
+            viewportHeight: video.clientHeight,
+            digitalZoom: digitalZoomScaleRef.current,
+          }
+        );
+      } catch (err: unknown) {
+        devWarn('frame-capture-error', {
+          message: err instanceof Error ? err.message : 'Capture failed',
+        });
+        return;
+      }
+
+      const skipOcrBecauseUnreadable =
+        visionCapture.isBlankFrame ||
+        (triggerSource === 'auto-pick' &&
+          visionCapture.visibilityStatus === 'fog-or-severe-blur');
+
+      let parsed: ParsedMcqQuestion | null = null;
+      let ocrDurationMs: number | undefined;
+
+      if (mode !== 'vision-fallback' && !skipOcrBecauseUnreadable) {
+        try {
+          onStatusChange('ocr-scanning', 'Running local OCR on scan region...');
+          setOverlayHint('Reading text locally...');
+          await yieldToNextPaint();
+          if (!mountedRef.current || !isVideoElementReady(video)) return;
+
+          const ocrResult = await getOcrPipeline().recognizeVideoFrame(video, {
+            maxDimension: ocrMaxDim,
+            minConfidence: currentSettings.minOcrConfidence,
+            scanRegion: currentSettings.scanRegion,
+            objectFit: 'cover',
+            digitalZoom: digitalZoomScaleRef.current,
+          });
+
+          if (!mountedRef.current) return;
+          if (ocrResult) {
+            parsed = ocrResult.parsed;
+            ocrDurationMs = ocrResult.ocrDurationMs;
+            const honestPct = computeHonestOcrConfidencePercent({
+              rawConfidence: ocrResult.ocrConfidence,
+              parsed: ocrResult.parsed,
+              imageQualityPercent: liveImageQualityRef.current,
+              visibilityStatus: ocrResult.metrics.visibilityStatus,
+            });
+            setLiveOcrConfidence(honestPct);
+            autoOptimizerRef.current.markOcrResult(honestPct, ocrResult.parsed, Date.now());
+          }
+        } catch (ocrErr: unknown) {
+          devWarn('ocr-fallback-to-vision', {
+            message: ocrErr instanceof Error ? ocrErr.message : 'OCR worker error',
+          });
+        }
+      }
+
+      if (visionCapture && parsed?.questionFocusBox) {
+        visionCapture = await cropVisionCaptureByFocusBox(
+          visionCapture,
+          parsed.questionFocusBox,
+          Math.max(1024, visionMaxDim)
+        );
+      }
+
+      await processRecognizedQuestion({
+        parsed,
+        visionCapture,
+        triggerSource,
+        ocrDurationMs,
+        captureSignature,
+      });
+    },
+    [getOcrPipeline, onStatusChange, processRecognizedQuestion]
+  );
+
+  const triggerAutoTextFocus = useCallback(async (focusPoint: { x: number; y: number }) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    const video = videoRef.current;
+    const container = viewportContainerRef.current;
+    if (!track || !video || !container) return;
+
+    const caps = detectCameraFocusCapabilities(track);
+    const rect = container.getBoundingClientRect();
+    const camPoint = mapViewportPointToCameraPoint({
+      x: focusPoint.x * rect.width,
+      y: focusPoint.y * rect.height,
+      viewportWidth: rect.width,
+      viewportHeight: rect.height,
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      objectFit: 'cover',
+      digitalZoom: digitalZoomScaleRef.current,
+    });
+
+    let targetEv: number | null = null;
+    if (caps.exposureCompensationRange) {
+      const expStats = sampleLocalRegionExposure(video, camPoint.x, camPoint.y);
+      if (expStats) {
+        const currentSettings = (track.getSettings?.() ?? {}) as {
+          exposureCompensation?: number;
+        };
+        targetEv = computeSafeExposureCompensation({
+          meanLuminance: expStats.meanLuminance,
+          highlightRatio: expStats.highlightRatio,
+          minEv: caps.exposureCompensationRange.min,
+          maxEv: caps.exposureCompensationRange.max,
+          step: caps.exposureCompensationRange.step,
+          currentEv: currentSettings.exposureCompensation,
+        });
+      }
+    }
+
+    await triggerPointAutofocus({
+      track,
+      capabilities: caps,
+      point: camPoint,
+      targetEv,
+    });
+  }, []);
+
+  const startCameraStream = useCallback(
+    async (opts?: { deviceId?: string | null; facing?: 'environment' | 'user'; forceRestart?: boolean }) => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+      ) {
+        const isInsecure = typeof window !== 'undefined' && window.isSecureContext === false;
+        const resolution = classifyCameraInitializationError(
+          { name: isInsecure ? 'SecurityError' : 'UnsupportedError' },
+          { isSecureContext: !isInsecure }
+        );
+        setCameraState('unsupported');
+        updateDiag({ cameraState: 'unsupported' });
+        setCameraError(resolution.message);
+        setCameraSettingsSteps(resolution.settingsSteps);
+        onStatusChange(
+          'error',
+          isInsecure
+            ? 'HTTPS required for live camera — image upload available'
+            : 'Camera API unsupported in this browser'
+        );
+        return;
+      }
+
+      const targetFacing = opts?.facing ?? facingMode;
+      const targetDeviceId = opts?.deviceId !== undefined ? opts.deviceId : selectedDeviceId;
+      const activeTrack = streamRef.current?.getVideoTracks()?.[0];
+      const hasLiveTrack = Boolean(activeTrack && activeTrack.readyState === 'live');
+      const currentActiveDeviceId = activeTrack?.getSettings?.().deviceId ?? selectedDeviceId ?? null;
+
+      // Never repeatedly request camera permission when permission is already granted
+      // and the requested live video track is already active.
+      if (
+        !shouldRequestNewCameraStream({
+          hasLiveStreamTrack: hasLiveTrack,
+          permissionState: permissionStateRef.current,
+          permissionGrantedInSession: permissionGrantedSessionRef.current,
+          currentDeviceId: currentActiveDeviceId,
+          targetDeviceId,
+          currentFacing: facingMode,
+          targetFacing,
+          forceRestart: opts?.forceRestart,
+        })
+      ) {
+        setCameraState('active');
+        setCameraError('');
+        setCameraSettingsSteps([]);
+        return;
+      }
+
+      // If an identical initial acquisition is already in flight, join it rather than issuing
+      // duplicate concurrent getUserMedia requests (unless forceRestart or invalidated by unmount).
+      if (
+        !opts?.forceRestart &&
+        inFlightAcquireRef.current &&
+        opts?.deviceId === undefined &&
+        opts?.facing === undefined
+      ) {
+        const activePromise = inFlightAcquireRef.current;
+        const activeAcquireSnapshot = acquireIdRef.current;
+        await activePromise.catch(() => undefined);
+        if (mountedRef.current && acquireIdRef.current === activeAcquireSnapshot) {
+          return;
+        }
+      }
+
+      stopTracks();
+      detectorRef.current.reset();
+      const myAcquireId = acquireIdRef.current;
+
+      if (inFlightAcquireRef.current) {
+        await inFlightAcquireRef.current.catch(() => undefined);
+        if (!mountedRef.current || myAcquireId !== acquireIdRef.current) {
+          return;
+        }
+      }
+
+      const runAcquire = async () => {
+        const startCopy = resolveCameraStartingCopy(
+          permissionStateRef.current,
+          permissionGrantedSessionRef.current
+        );
+        setCameraState('starting');
+        updateDiag({ cameraState: 'starting', detectorState: 'waiting-initial' });
+        setCameraError('');
+        setCameraSettingsSteps([]);
+        onStatusChange('camera-starting', startCopy.statusDetail);
+
+        const preferredConstraints: MediaTrackConstraints = targetDeviceId
+          ? {
+              deviceId: { exact: targetDeviceId },
+              width: { ideal: 1920, max: 3840 },
+              height: { ideal: 1080, max: 2160 },
+              focusMode: { ideal: 'continuous' },
+              imageStabilization: { ideal: true },
+            } as unknown as MediaTrackConstraints
+          : {
+              facingMode: { ideal: targetFacing },
+              width: { ideal: 1920, max: 3840 },
+              height: { ideal: 1080, max: 2160 },
+              focusMode: { ideal: 'continuous' },
+              imageStabilization: { ideal: true },
+            } as unknown as MediaTrackConstraints;
+
+        let acquiredStream: MediaStream | null = null;
+        try {
+          devLog('camera-getUserMedia-request', {
+            targetFacing,
+            hasDeviceId: Boolean(targetDeviceId),
+          });
+          try {
+            acquiredStream = await navigator.mediaDevices.getUserMedia({
+              video: preferredConstraints,
+              audio: false,
+            });
+          } catch (constraintErr: unknown) {
+            const errName = (constraintErr as { name?: string })?.name ?? '';
+            if (
+              errName === 'OverconstrainedError' ||
+              errName === 'ConstraintNotSatisfiedError'
+            ) {
+              // Graceful constraint fallback on devices rejecting ideal/exact resolution
+              acquiredStream = await navigator.mediaDevices.getUserMedia({
+                video: targetDeviceId ? true : { facingMode: { ideal: targetFacing } },
+                audio: false,
+              });
+            } else {
+              throw constraintErr;
+            }
+          }
+
+          if (!mountedRef.current || myAcquireId !== acquireIdRef.current) {
+            for (const track of acquiredStream.getTracks()) {
+              try {
+                track.stop();
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+
+          streamRef.current = acquiredStream;
+          const video = videoRef.current;
+          if (!video) {
+            stopTracks();
+            return;
+          }
+
+          video.srcObject = acquiredStream;
+          await video.play().catch(() => undefined);
+
+          const ready = await waitForVideoReady(video);
+          if (!mountedRef.current || myAcquireId !== acquireIdRef.current) {
+            return;
+          }
+
+          if (!ready) {
+            throw new Error('Camera stream started, but video frames never became ready.');
+          }
+
+          setVideoDimensions({ w: video.videoWidth, h: video.videoHeight });
+
+          const [track] = acquiredStream.getVideoTracks();
+          let zoomRange: { min?: number; max?: number; step?: number } | null = null;
+          hardwareZoomFailedRef.current = false;
+          if (track) {
+            try {
+              const caps = track.getCapabilities?.() as MediaTrackCapabilities & {
+                torch?: boolean;
+                zoom?: { min?: number; max?: number; step?: number };
+                focusMode?: string[];
+                focusDistance?: { min?: number; max?: number };
+                pointsOfInterest?: boolean;
+                imageStabilization?: boolean;
+              };
+              setTorchSupported(Boolean(caps?.torch));
+              const detectedFocusCaps = detectCameraFocusCapabilities(track);
+              setFocusCapabilities(detectedFocusCaps);
+              const canFocus = Boolean(
+                detectedFocusCaps.supportsPointFocus ||
+                  detectedFocusCaps.supportsFocusLock ||
+                  detectedFocusCaps.supportsFocusDistance
+              );
+              setSupportsTapFocus(canFocus);
+              zoomRange = caps?.zoom ?? null;
+
+              const advConstraints: Record<string, unknown> = {};
+              if (caps?.focusMode?.includes('continuous')) {
+                advConstraints.focusMode = 'continuous';
+              }
+              if (caps?.imageStabilization) {
+                advConstraints.imageStabilization = true;
+              }
+              if (Object.keys(advConstraints).length > 0) {
+                try {
+                  await track.applyConstraints({
+                    advanced: [advConstraints] as unknown as MediaTrackConstraintSet[],
+                  });
+                } catch {
+                  // Ignore if unsupported
+                }
+              }
+            } catch {
+              setTorchSupported(false);
+              setSupportsTapFocus(false);
+              setFocusCapabilities(detectCameraFocusCapabilities(null));
+            }
+
+            track.addEventListener('ended', () => {
+              if (!mountedRef.current) return;
+              streamRef.current = null;
+              setTorchSupported(false);
+              setTorchEnabled(false);
+              setZoomNotice(null);
+              releaseWakeLock();
+              setCameraState('interrupted');
+              updateDiag({ cameraState: 'interrupted', videoResolution: 'none' });
+              const msg = 'Camera stream disconnected or ended by the browser/OS.';
+              setCameraError(msg);
+              onStatusChange('paused', 'Camera disconnected');
+              emitVisibilityAlert(
+                'camera-issue',
+                'Camera Disconnected',
+                msg,
+                'Tap Start / Resume Camera on your scanning device to continue.',
+                true
+              );
+            });
+          }
+
+          let enumeratedVideoDevices: MediaDeviceInfo[] = [];
+          if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+            const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+            enumeratedVideoDevices = all.filter((d) => d.kind === 'videoinput');
+            if (mountedRef.current && myAcquireId === acquireIdRef.current) {
+              setVideoDevices(enumeratedVideoDevices);
+            }
+          }
+
+          const activeDeviceId = track?.getSettings?.().deviceId ?? targetDeviceId ?? null;
+          const nextZoomCaps = resolveCameraZoomCapabilities({
+            zoomRange,
+            devices: enumeratedVideoDevices,
+            facingMode: targetFacing,
+            currentDeviceId: activeDeviceId,
+          });
+          if (nextZoomCaps.primaryBackDeviceId) {
+            primaryBackDeviceIdRef.current = nextZoomCaps.primaryBackDeviceId;
+          }
+          zoomCapsRef.current = nextZoomCaps;
+          if (mountedRef.current && myAcquireId === acquireIdRef.current) {
+            setZoomCaps(nextZoomCaps);
+          }
+
+          const initialPlan = resolveCameraZoomPlan({
+            desiredZoom: zoomLevelRef.current,
+            capabilities: nextZoomCaps,
+            facingMode: targetFacing,
+            activeDeviceId,
+            hardwareZoomFailed: false,
+            allowMultiLensSwitch: true,
+          });
+
+          if (
+            initialPlan.requiresLensSwitchTo === 'ultra-wide' &&
+            nextZoomCaps.ultraWideDeviceId &&
+            activeDeviceId !== nextZoomCaps.ultraWideDeviceId
+          ) {
+            // Re-acquire directly on ultra-wide rear lens when 0.5x was pre-selected
+            void startCameraStream({
+              deviceId: nextZoomCaps.ultraWideDeviceId,
+              facing: 'environment',
+            });
+            return;
+          }
+
+          let initialDigitalScale = initialPlan.digitalZoomScale;
+          let initialStrategy = initialPlan.strategy;
+          if (track && initialPlan.targetHardwareZoom !== null) {
+            try {
+              await track.applyConstraints({
+                advanced: [{ zoom: initialPlan.targetHardwareZoom } as MediaTrackConstraintSet],
+              });
+            } catch {
+              hardwareZoomFailedRef.current = true;
+              const fallbackPlan = resolveCameraZoomPlan({
+                desiredZoom: zoomLevelRef.current,
+                capabilities: nextZoomCaps,
+                facingMode: targetFacing,
+                activeDeviceId,
+                hardwareZoomFailed: true,
+                allowMultiLensSwitch: false,
+              });
+              initialDigitalScale = fallbackPlan.digitalZoomScale;
+              initialStrategy = fallbackPlan.strategy;
+            }
+          }
+
+          digitalZoomScaleRef.current = initialDigitalScale;
+          if (mountedRef.current && myAcquireId === acquireIdRef.current) {
+            setDigitalZoomScale(initialDigitalScale);
+            setZoomSourceKind(
+              initialStrategy === 'hybrid-digital'
+                ? 'hybrid'
+                : initialStrategy === 'digital-fallback'
+                  ? 'digital'
+                  : initialStrategy === 'multi-lens'
+                    ? 'multi-lens'
+                    : 'native'
+            );
+          }
+
+          const resolution = `${video.videoWidth}x${video.videoHeight}`;
+          permissionGrantedSessionRef.current = true;
+          permissionStateRef.current = 'granted';
+          setPermissionState('granted');
+          setCameraSettingsSteps([]);
+          setCameraState('active');
+          updateDiag({ cameraState: 'active', videoResolution: resolution });
+          devLog('camera-ready', { resolution });
+          void acquireWakeLock();
+
+          onStatusChange(
+            'watching-scene',
+            'Auto-scanning live — align question inside the scan box'
+          );
+          setOverlayHint('Auto-scanning · Align question inside box');
+        } catch (err: unknown) {
+          if (acquiredStream) {
+            for (const track of acquiredStream.getTracks()) {
+              try {
+                track.stop();
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (!mountedRef.current || myAcquireId !== acquireIdRef.current) {
+            return;
+          }
+
+          stopTracks();
+          const domErr = err as { name?: string; message?: string };
+          const name = domErr?.name ?? '';
+          devWarn('camera-error', { name, message: domErr?.message });
+
+          const resolved = classifyCameraInitializationError(err, {
+            isSecureContext: typeof window !== 'undefined' ? window.isSecureContext !== false : true,
+          });
+          if (resolved.state === 'permission-denied') {
+            permissionGrantedSessionRef.current = false;
+            permissionStateRef.current = 'denied';
+            setPermissionState('denied');
+          }
+
+          setCameraState(resolved.state);
+          updateDiag({ cameraState: resolved.state, videoResolution: 'none' });
+          setCameraError(resolved.message);
+          setCameraSettingsSteps(resolved.settingsSteps);
+          onStatusChange(
+            'error',
+            resolved.state === 'permission-denied'
+              ? 'Camera permission denied — enable in browser settings or upload image'
+              : 'Camera unavailable — image upload available'
+          );
+        }
+      };
+
+      const promise = runAcquire();
+      inFlightAcquireRef.current = promise;
+      try {
+        await promise;
+      } finally {
+        if (inFlightAcquireRef.current === promise) {
+          inFlightAcquireRef.current = null;
+        }
+      }
+    },
+    [facingMode, onStatusChange, selectedDeviceId, stopTracks, updateDiag]
+  );
+
+  const scheduleZoomDetectorReset = useCallback(() => {
+    if (zoomDetectorResetTimerRef.current) {
+      clearTimeout(zoomDetectorResetTimerRef.current);
+    }
+    zoomDetectorResetTimerRef.current = setTimeout(() => {
+      zoomDetectorResetTimerRef.current = null;
+      currentParsedQuestionRef.current = null;
+      detectorRef.current.reset();
+    }, 240);
+  }, []);
+
+  const queueHardwareZoomConstraint = useCallback(
+    (track: MediaStreamTrack, targetZoom: number) => {
+      pendingHardwareZoomRef.current = { track, zoom: targetZoom };
+      if (applyingHardwareZoomRef.current) {
+        return;
+      }
+
+      applyingHardwareZoomRef.current = true;
+      void (async () => {
+        try {
+          while (pendingHardwareZoomRef.current) {
+            const nextOp = pendingHardwareZoomRef.current;
+            pendingHardwareZoomRef.current = null;
+            if (!mountedRef.current || nextOp.track.readyState === 'ended') {
+              continue;
+            }
+            try {
+              await nextOp.track.applyConstraints({
+                advanced: [{ zoom: nextOp.zoom } as MediaTrackConstraintSet],
+              });
+            } catch {
+              hardwareZoomFailedRef.current = true;
+              const fallbackPlan = resolveCameraZoomPlan({
+                desiredZoom: zoomLevelRef.current,
+                capabilities: zoomCapsRef.current,
+                facingMode,
+                activeDeviceId:
+                  streamRef.current?.getVideoTracks()[0]?.getSettings?.().deviceId ??
+                  selectedDeviceId,
+                hardwareZoomFailed: true,
+                allowMultiLensSwitch: false,
+              });
+              digitalZoomScaleRef.current = fallbackPlan.digitalZoomScale;
+              if (mountedRef.current) {
+                setDigitalZoomScale(fallbackPlan.digitalZoomScale);
+                setZoomSourceKind('digital');
+              }
+            }
+          }
+        } finally {
+          applyingHardwareZoomRef.current = false;
+        }
+      })();
+    },
+    [facingMode, selectedDeviceId]
+  );
+
+  const applyZoomImmediate = useCallback(
+    (
+      rawZoom: number,
+      options?: {
+        allowMultiLensSwitch?: boolean;
+        resetDetector?: boolean;
+      }
+    ) => {
+      const clamped = clampCameraZoom(rawZoom);
+      setZoomLevel(clamped);
+      zoomLevelRef.current = clamped;
+
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (cameraState !== 'active' || !track) {
+        return;
+      }
+
+      const currentDeviceId = track.getSettings?.().deviceId ?? selectedDeviceId;
+      const plan = resolveCameraZoomPlan({
+        desiredZoom: clamped,
+        capabilities: zoomCapsRef.current,
+        facingMode,
+        activeDeviceId: currentDeviceId,
+        hardwareZoomFailed: hardwareZoomFailedRef.current,
+        allowMultiLensSwitch: options?.allowMultiLensSwitch ?? false,
+      });
+
+      if (plan.requiresLensSwitchTo === 'ultra-wide' && zoomCapsRef.current.ultraWideDeviceId) {
+        if (currentDeviceId) {
+          primaryBackDeviceIdRef.current = currentDeviceId;
+        }
+        setIsSwitchingZoom(true);
+        setSelectedDeviceId(zoomCapsRef.current.ultraWideDeviceId);
+        setDigitalZoomScale(1);
+        digitalZoomScaleRef.current = 1;
+        setZoomSourceKind('multi-lens');
+        setZoomNotice(null);
+        void startCameraStream({
+          deviceId: zoomCapsRef.current.ultraWideDeviceId,
+          facing: 'environment',
+        }).finally(() => {
+          if (mountedRef.current) setIsSwitchingZoom(false);
+        });
+        return;
+      }
+
+      if (plan.requiresLensSwitchTo === 'primary') {
+        const backId = primaryBackDeviceIdRef.current ?? zoomCapsRef.current.primaryBackDeviceId;
+        setIsSwitchingZoom(true);
+        setSelectedDeviceId(backId);
+        setZoomSourceKind('native');
+        setZoomNotice(null);
+        void startCameraStream({
+          deviceId: backId ?? null,
+          facing: 'environment',
+        }).finally(() => {
+          if (mountedRef.current) setIsSwitchingZoom(false);
+        });
+        return;
+      }
+
+      if (plan.targetHardwareZoom !== null) {
+        queueHardwareZoomConstraint(track, plan.targetHardwareZoom);
+      }
+
+      digitalZoomScaleRef.current = plan.digitalZoomScale;
+      setDigitalZoomScale(plan.digitalZoomScale);
+      setZoomSourceKind(
+        plan.strategy === 'hybrid-digital'
+          ? 'hybrid'
+          : plan.strategy === 'digital-fallback'
+            ? 'digital'
+            : plan.strategy === 'multi-lens'
+              ? 'multi-lens'
+              : 'native'
+      );
+
+      if (plan.strategy === 'widest-available' && clamped < 1.0) {
+        setZoomNotice('Widest lens active · 0.5× hardware unavailable');
+      } else {
+        setZoomNotice(null);
+      }
+
+      if (options?.resetDetector) {
+        scheduleZoomDetectorReset();
+      }
+    },
+    [
+      cameraState,
+      facingMode,
+      queueHardwareZoomConstraint,
+      scheduleZoomDetectorReset,
+      selectedDeviceId,
+      startCameraStream,
+    ]
+  );
+
+  const handleSelectZoomPreset = useCallback(
+    (nextZoom: number) => {
+      autoOptimizerRef.current.onManualZoomChanged();
+
+      const target = clampCameraZoom(nextZoom);
+      if (zoomPresetAnimRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(zoomPresetAnimRafRef.current);
+        zoomPresetAnimRafRef.current = null;
+      }
+      setIsScrubbingZoom(false);
+
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (cameraState !== 'active' || !track) {
+        setZoomLevel(target);
+        zoomLevelRef.current = target;
+        return;
+      }
+
+      const currentDeviceId = track.getSettings?.().deviceId ?? selectedDeviceId;
+      const targetPlan = resolveCameraZoomPlan({
+        desiredZoom: target,
+        capabilities: zoomCapsRef.current,
+        facingMode,
+        activeDeviceId: currentDeviceId,
+        hardwareZoomFailed: hardwareZoomFailedRef.current,
+        allowMultiLensSwitch: true,
+      });
+
+      // If switching physical lens for 0.5x ultra-wide or pure digital CSS transition, apply cleanly
+      if (
+        targetPlan.requiresLensSwitchTo !== null ||
+        targetPlan.strategy === 'digital-fallback' ||
+        targetPlan.strategy === 'widest-available' ||
+        typeof requestAnimationFrame !== 'function'
+      ) {
+        applyZoomImmediate(target, {
+          allowMultiLensSwitch: true,
+          resetDetector: true,
+        });
+        return;
+      }
+
+      // Smoothly interpolate native/hybrid zoom over 180ms without restarting the camera
+      const startZoom = zoomLevelRef.current;
+      if (Math.abs(target - startZoom) < 0.02) {
+        applyZoomImmediate(target, {
+          allowMultiLensSwitch: true,
+          resetDetector: true,
+        });
+        return;
+      }
+
+      const durationMs = 180;
+      const startTime = performance.now();
+      const stepFrame = (now: number) => {
+        if (!mountedRef.current) return;
+        const progress = Math.min(1, (now - startTime) / durationMs);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const lerped = startZoom + (target - startZoom) * eased;
+        applyZoomImmediate(progress >= 1 ? target : lerped, {
+          allowMultiLensSwitch: progress >= 1,
+          resetDetector: progress >= 1,
+        });
+        if (progress < 1) {
+          zoomPresetAnimRafRef.current = requestAnimationFrame(stepFrame);
+        } else {
+          zoomPresetAnimRafRef.current = null;
+        }
+      };
+
+      zoomPresetAnimRafRef.current = requestAnimationFrame(stepFrame);
+    },
+    [applyZoomImmediate, cameraState, facingMode, selectedDeviceId]
+  );
+
+  // Lifecycle: immediate camera permission & auto-start, permission-change watcher, visibility pause, cleanup
+  useEffect(() => {
+    mountedRef.current = true;
+    let activePermStatus: { removeEventListener?: (t: 'change', fn: () => void) => void; onchange?: unknown } | null = null;
+    let handlePermChange: (() => void) | null = null;
+
+    if (autoStartCamera) {
+      setCameraState('starting');
+      // Request camera immediately with zero delays, loading gates, or extra steps
+      void startCameraStream();
+
+      // Non-blocking Permissions API check to tailor UI copy & react if user allows/blocks in settings
+      void queryCameraPermissionStatus().then(({ state, statusObj }) => {
+        if (!mountedRef.current) return;
+        permissionStateRef.current = state;
+        setPermissionState(state);
+        if (state === 'granted') {
+          permissionGrantedSessionRef.current = true;
+        }
+        if (statusObj && typeof statusObj.addEventListener === 'function') {
+          handlePermChange = () => {
+            if (!mountedRef.current) return;
+            const updated =
+              statusObj.state === 'granted' ||
+              statusObj.state === 'denied' ||
+              statusObj.state === 'prompt'
+                ? statusObj.state
+                : 'unsupported';
+            permissionStateRef.current = updated;
+            setPermissionState(updated);
+            if (updated === 'granted') {
+              permissionGrantedSessionRef.current = true;
+              if (!streamRef.current && !inFlightAcquireRef.current) {
+                void startCameraStream();
+              }
+            } else if (updated === 'denied') {
+              permissionGrantedSessionRef.current = false;
+              stopTracks();
+              const deniedRes = classifyCameraInitializationError({ name: 'NotAllowedError' });
+              setCameraState('permission-denied');
+              setCameraError(deniedRes.message);
+              setCameraSettingsSteps(deniedRes.settingsSteps);
+              updateDiag({ cameraState: 'permission-denied', videoResolution: 'none' });
+              onStatusChange('error', 'Camera permission denied — enable in browser settings');
+            }
+          };
+          statusObj.addEventListener('change', handlePermChange);
+          activePermStatus = statusObj;
+        }
+      });
+    } else {
+      setCameraState('stopped');
+      setCameraError('Camera ready. Tap Start Camera to begin.');
+    }
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        analyzeAbortRef.current?.abort();
+        activeRequestSeqRef.current += 1;
+        isAnalyzingRef.current = false;
+        setIsAnalyzing(false);
+        if (streamRef.current) {
+          stopTracks();
+          setCameraState('interrupted');
+          updateDiag({ cameraState: 'interrupted' });
+          setCameraError(
+            'Camera paused automatically when tab went to background or screen locked.'
+          );
+          setCameraSettingsSteps([]);
+          onStatusChange('paused', 'Paused while tab was hidden — click Resume Camera');
+        }
+      }
+    };
+
+    const handlePageHide = () => {
+      analyzeAbortRef.current?.abort();
+      stopTracks();
+    };
+
+    const handleOffline = () => {
+      setIsOffline(true);
+      onStatusChange('offline', 'Network offline — local OCR available, AI paused');
+      setOverlayHint('Offline · Waiting for connection');
+    };
+
+    const handleOnline = () => {
+      setIsOffline(false);
+      detectorRef.current.reset();
+      if (streamRef.current) {
+        onStatusChange('watching-scene', 'Connection restored — auto-scanning active');
+        setOverlayHint('Connection restored · Auto-scanning');
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      mountedRef.current = false;
+      if (activePermStatus && handlePermChange && typeof activePermStatus.removeEventListener === 'function') {
+        activePermStatus.removeEventListener('change', handlePermChange);
+      }
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+      analyzeAbortRef.current?.abort();
+      activeRequestSeqRef.current += 1;
+      stopTracks();
+      void ocrPipelineRef.current?.dispose();
+      ocrPipelineRef.current = null;
+      releaseFrameProcessorBuffers();
+      updateDiag({ cameraState: 'stopped' });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Non-blocking sequential scene-change & OCR loop (fault-tolerant for 4+ hour continuous sessions)
+  useEffect(() => {
+    if (cameraState !== 'active' || isOffline) {
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      if (cancelled || !mountedRef.current) return;
+
+      try {
+        // Periodic recovery if an unreadable frame stayed in front of camera for >10s
+        if (
+          lastUnreadableAtRef.current > 0 &&
+          Date.now() - lastUnreadableAtRef.current > 10000
+        ) {
+          lastUnreadableAtRef.current = 0;
+          detectorRef.current.reset();
+        }
+
+        const video = videoRef.current;
+        if (
+          video &&
+          isVideoElementReady(video) &&
+          !isAnalyzingRef.current
+        ) {
+          const signature = sampleVideoSignature(
+            video,
+            settingsRef.current.scanRegion,
+            'cover',
+            digitalZoomScaleRef.current
+          );
+          if (signature) {
+            const nowMs = Date.now();
+            const quality = assessFrameQualityFromSignature(
+              signature,
+              video.videoWidth,
+              video.videoHeight,
+              digitalZoomScaleRef.current
+            );
+            liveImageQualityRef.current = quality.qualityScore;
+            setLiveImageQuality(quality.qualityScore);
+
+            const evalResult = detectorRef.current.evaluateFrame(signature, isAnalyzingRef.current);
+            const currentSens = settingsRef.current.changeSensitivity ?? 0.03;
+            const sceneChanged =
+              evalResult.sceneDelta >= currentSens || evalResult.action === 'auto-pick';
+
+            if (sceneChanged) {
+              autoPickHoldUntilRef.current = 0;
+              currentParsedQuestionRef.current = null;
+              autoOptimizerRef.current.onNewPageDetected(nowMs, zoomLevelRef.current);
+              setLiveOcrConfidence(0);
+            }
+
+            if (nowMs >= autoPickHoldUntilRef.current) {
+              const unstable =
+                evalResult.motionDelta > 0.12 ||
+                evalResult.reason === 'scene-changing' ||
+                evalResult.reason === 'stabilizing';
+              setIsMotionUnstable(unstable);
+
+              const hasCleanQuestionInView = Boolean(
+                currentParsedQuestionRef.current?.isValidPracticeQuestion &&
+                  (currentParsedQuestionRef.current?.confidence ?? 0) >= 0.70
+              );
+              const blurry = Boolean(
+                (signature.isBlurry || quality.issues.includes('blur')) && !hasCleanQuestionInView
+              );
+              setIsBlurry(blurry);
+
+              updateDiag({
+                detectorState: evalResult.state,
+                lastSceneDelta: Number(evalResult.sceneDelta.toFixed(3)),
+              });
+
+              const optAction = autoOptimizerRef.current.evaluateTick({
+                nowMs,
+                quality,
+                currentZoom: zoomLevelRef.current,
+                minAutoZoom: 1.0,
+                maxAutoZoom: MAX_CAMERA_ZOOM,
+                isBlankFrame: evalResult.action === 'skip-blank',
+                isMotionUnstable: unstable,
+                isAnalyzing: isAnalyzingRef.current,
+                focusLockedByUser: focusLockedRef.current,
+              });
+
+              if (optAction.type === 'focus') {
+                void triggerAutoTextFocus(optAction.focusPoint);
+              }
+
+              if (evalResult.action === 'skip-blank') {
+                setLiveOcrConfidence(0);
+                const isDark = signature.mean < 40;
+                const isGlare = signature.mean > 250;
+                const title = isDark
+                  ? 'Camera Covered or Too Dark'
+                  : isGlare
+                    ? 'Heavy Glare or Blank White Frame'
+                    : 'Blank Scan Region';
+                const msg = isDark
+                  ? 'Your question is not visible because the lens appears covered or dark.'
+                  : isGlare
+                    ? 'Your question is not visible due to glare or blank white exposure.'
+                    : 'Blank area in scan box. Align a question inside the box or move to the next question.';
+                setOverlayHint(title);
+                onStatusChange('no-question-in-view', msg);
+              } else {
+                const isFastMotion =
+                  evalResult.action === 'wait-motion' && evalResult.motionDelta >= 0.08;
+                const alreadyAnsweredLockedScene =
+                  evalResult.action === 'hold' &&
+                  Boolean(lastAnsweredFingerprintRef.current || lastAnsweredQuestionRef.current);
+
+                if (!isFastMotion && !alreadyAnsweredLockedScene) {
+                  await runLiveFrameCapturePipeline(video, 'auto-pick', signature);
+                }
+              }
+            }
+          }
+        }
+      } catch (err: unknown) {
+        devWarn('auto-scan-tick-error', {
+          message: err instanceof Error ? err.message : 'Unexpected scanner tick error',
+        });
+      } finally {
+        if (!cancelled && mountedRef.current) {
+          const detState = detectorRef.current.currentState;
+          const delayMs =
+            detState === 'changing' || detState === 'waiting-initial'
+              ? 95
+              : Math.max(110, Math.min(800, settingsRef.current.samplingIntervalMs));
+          timerId = setTimeout(() => {
+            void tick();
+          }, delayMs);
+        }
+      }
+    };
+
+    timerId = setTimeout(() => {
+      void tick();
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [
+    cameraState,
+    emitVisibilityAlert,
+    isOffline,
+    onStatusChange,
+    runLiveFrameCapturePipeline,
+    triggerAutoTextFocus,
+    updateDiag,
+  ]);
+
+  const handleStopOrStartCamera = () => {
+    if (cameraState === 'active') {
+      analyzeAbortRef.current?.abort();
+      activeRequestSeqRef.current += 1;
+      isAnalyzingRef.current = false;
+      setIsAnalyzing(false);
+      stopTracks();
+      detectorRef.current.reset();
+      setCameraState('stopped');
+      updateDiag({ cameraState: 'stopped', detectorState: 'idle' });
+      setCameraError('Camera stopped. Click Start Camera to resume scanning.');
+      onStatusChange('paused', 'Camera stopped');
+    } else {
+      void startCameraStream();
+    }
+  };
+
+  const handleDoubleTapFocus = useCallback(
+    async (x: number, y: number, rect: DOMRect) => {
+      if (!isLive) return;
+
+      const opSeq = ++focusOpSeqRef.current;
+      clearFocusTimers();
+
+      const track = streamRef.current?.getVideoTracks()[0];
+      const video = videoRef.current;
+      const caps = detectCameraFocusCapabilities(track);
+      setFocusCapabilities(caps);
+
+      const camPoint = mapViewportPointToCameraPoint({
+        x,
+        y,
+        viewportWidth: rect.width,
+        viewportHeight: rect.height,
+        videoWidth: video?.videoWidth ?? 0,
+        videoHeight: video?.videoHeight ?? 0,
+        objectFit: 'cover',
+        digitalZoom: digitalZoomScaleRef.current,
+      });
+
+      let targetEv: number | null = null;
+      if (caps.exposureCompensationRange && video) {
+        const expStats = sampleLocalRegionExposure(video, camPoint.x, camPoint.y);
+        if (expStats) {
+          const currentSettings = (track?.getSettings?.() ?? {}) as {
+            exposureCompensation?: number;
+          };
+          targetEv = computeSafeExposureCompensation({
+            meanLuminance: expStats.meanLuminance,
+            highlightRatio: expStats.highlightRatio,
+            minEv: caps.exposureCompensationRange.min,
+            maxEv: caps.exposureCompensationRange.max,
+            step: caps.exposureCompensationRange.step,
+            currentEv: currentSettings.exposureCompensation,
+          });
+        }
+      }
+
+      const canTargetOrLock = caps.supportsPointFocus || caps.supportsFocusLock;
+      if (!track || !canTargetOrLock) {
+        if (track && caps.supportsExposureAdjustment && targetEv !== null) {
+          await triggerPointAutofocus({
+            track,
+            capabilities: caps,
+            point: camPoint,
+            targetEv,
+          });
+        }
+        if (!mountedRef.current || focusOpSeqRef.current !== opSeq) return;
+        setFocusState({ x, y, phase: 'unsupported', key: opSeq });
+        showTransientFocusNotice(
+          'Automatic focus active — tap-to-focus & focus lock not supported on this device',
+          2800
+        );
+        focusFadeTimerRef.current = setTimeout(() => {
+          focusFadeTimerRef.current = null;
+          if (mountedRef.current && focusOpSeqRef.current === opSeq) {
+            setFocusState(null);
+          }
+        }, 1600);
+        return;
+      }
+
+      setFocusNotice(null);
+      setFocusState({ x, y, phase: 'focusing', key: opSeq });
+
+      const pointResult = await triggerPointAutofocus({
+        track,
+        capabilities: caps,
+        point: camPoint,
+        targetEv,
+      });
+
+      if (!mountedRef.current || focusOpSeqRef.current !== opSeq) return;
+
+      // Allow autofocus lens sweep to converge at the selected point before locking
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 550);
+      });
+
+      if (!mountedRef.current || focusOpSeqRef.current !== opSeq) return;
+
+      const lockResult = await lockCameraFocus({ track, capabilities: caps });
+
+      if (!mountedRef.current || focusOpSeqRef.current !== opSeq) return;
+
+      if (lockResult.locked) {
+        setFocusState({
+          x,
+          y,
+          phase: 'locked',
+          key: opSeq,
+          modeLabel: lockResult.modeUsed === 'manual' ? 'AF Locked' : 'Focus Locked',
+        });
+        return;
+      }
+
+      if (pointResult.pointApplied) {
+        setFocusState({ x, y, phase: 'auto-settled', key: opSeq });
+        showTransientFocusNotice(
+          'Focused at area (continuous AF — focus lock unsupported on this device)',
+          2600
+        );
+      } else {
+        setFocusState({ x, y, phase: 'unsupported', key: opSeq });
+        showTransientFocusNotice(
+          'Automatic focus active — manual focus lock unsupported on this device',
+          2600
+        );
+      }
+
+      focusFadeTimerRef.current = setTimeout(() => {
+        focusFadeTimerRef.current = null;
+        if (mountedRef.current && focusOpSeqRef.current === opSeq) {
+          setFocusState(null);
+        }
+      }, 2200);
+    },
+    [clearFocusTimers, isLive, showTransientFocusNotice]
+  );
+
+  const handleUnlockFocus = useCallback(async () => {
+    focusOpSeqRef.current += 1;
+    clearFocusTimers();
+    setFocusState(null);
+
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (track) {
+      const caps = detectCameraFocusCapabilities(track);
+      await unlockCameraFocus({ track, capabilities: caps });
+    }
+
+    if (mountedRef.current) {
+      showTransientFocusNotice('Focus unlocked · Continuous autofocus active', 2000);
+    }
+  }, [clearFocusTimers, showTransientFocusNotice]);
+
+  const handlePreviewPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const container = viewportContainerRef.current;
+    if (!container || !isLive) return;
+    if (!e.isPrimary || e.button > 0) return;
+
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, [role="group"], [data-focus-control="true"]')) {
+      return;
+    }
+
+    const rect = container.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const now = performance.now();
+    const prev = lastPreviewTapRef.current;
+
+    if (prev && now - prev.time <= 350 && Math.hypot(x - prev.x, y - prev.y) <= 48) {
+      lastPreviewTapRef.current = null;
+      void handleDoubleTapFocus(x, y, rect);
+    } else {
+      lastPreviewTapRef.current = { x, y, time: now };
+    }
+  };
+
+  const handleManualPickNow = () => {
+    const video = videoRef.current;
+    if (!video || !isVideoElementReady(video) || isAnalyzingRef.current) return;
+
+    const sig = sampleVideoSignature(
+      video,
+      settings.scanRegion,
+      'cover',
+      digitalZoomScaleRef.current
+    );
+    if (sig) {
+      detectorRef.current.markCaptured(sig);
+    }
+    void runLiveFrameCapturePipeline(video, 'manual');
+  };
+
+  const handleToggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || !torchSupported) return;
+    const next = !torchEnabled;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as MediaTrackConstraintSet],
+      });
+      setTorchEnabled(next);
+    } catch {
+      setTorchSupported(false);
+    }
+  };
+
+  const handleZoomSliderInput = useCallback(
+    (rawValue: number) => {
+      autoOptimizerRef.current.onManualZoomChanged();
+      if (zoomPresetAnimRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(zoomPresetAnimRafRef.current);
+        zoomPresetAnimRafRef.current = null;
+      }
+      setIsScrubbingZoom(true);
+      applyZoomImmediate(rawValue, {
+        allowMultiLensSwitch: false,
+        resetDetector: false,
+      });
+    },
+    [applyZoomImmediate]
+  );
+
+  const handleZoomSliderCommit = useCallback(() => {
+    setIsScrubbingZoom(false);
+    applyZoomImmediate(zoomLevelRef.current, {
+      allowMultiLensSwitch: true,
+      resetDetector: true,
+    });
+  }, [applyZoomImmediate]);
+
+  const handleSwitchCamera = async () => {
+    autoOptimizerRef.current.resetAll();
+    setLiveImageQuality(0);
+    liveImageQualityRef.current = 0;
+    setLiveOcrConfidence(0);
+    setZoomLevel(1.0);
+    zoomLevelRef.current = 1.0;
+    setDigitalZoomScale(1.0);
+    digitalZoomScaleRef.current = 1.0;
+    hardwareZoomFailedRef.current = false;
+    setZoomNotice(null);
+
+    if (videoDevices.length > 1 && streamRef.current) {
+      const currentTrack = streamRef.current.getVideoTracks()[0];
+      const currentId = currentTrack?.getSettings().deviceId;
+      const idx = videoDevices.findIndex((d) => d.deviceId === currentId);
+      const next = videoDevices[(idx + 1) % videoDevices.length];
+      if (next) {
+        setSelectedDeviceId(next.deviceId);
+        await startCameraStream({ deviceId: next.deviceId });
+        return;
+      }
+    }
+
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(nextFacing);
+    setSelectedDeviceId(null);
+    await startCameraStream({ deviceId: null, facing: nextFacing });
+  };
+
+  const handleFallbackUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    analyzeAbortRef.current?.abort();
+    activeRequestSeqRef.current += 1;
+    isAnalyzingRef.current = false;
+    setIsAnalyzing(false);
+
+    onStatusChange('capturing-frame', 'Preparing uploaded practice image...');
+    try {
+      const uploadVisionMaxDim = Math.min(settings.imageMaxDimension, 1280);
+      let visionCapture = await captureImageBlobForVision(file, uploadVisionMaxDim);
+      if (!mountedRef.current) return;
+      let parsed: ParsedMcqQuestion | null = null;
+      let ocrDurationMs: number | undefined;
+
+      if (settings.analysisMode !== 'vision-fallback') {
+        try {
+          onStatusChange('ocr-scanning', 'Running local OCR on uploaded image...');
+          const ocrRes = await getOcrPipeline().recognizeImageBlob(file, {
+            maxDimension: settings.imageMaxDimension,
+            minConfidence: settings.minOcrConfidence,
+          });
+          if (!mountedRef.current) return;
+          parsed = ocrRes.parsed;
+          ocrDurationMs = ocrRes.ocrDurationMs;
+        } catch {
+          // Vision fallback handles image cleanly if OCR fails
+        }
+      }
+
+      if (parsed?.questionFocusBox) {
+        visionCapture = await cropVisionCaptureByFocusBox(
+          visionCapture,
+          parsed.questionFocusBox,
+          Math.max(1024, uploadVisionMaxDim)
+        );
+        if (!mountedRef.current) return;
+      }
+
+      await processRecognizedQuestion({
+        parsed,
+        visionCapture,
+        triggerSource: 'upload',
+        ocrDurationMs,
+      });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : 'Failed to process selected image.';
+      onStatusChange('error', msg);
+      onAnalysisError(msg);
+    }
+  };
+
+  return (
+    <div className="w-full border-b border-[#E5E7EB] bg-white overflow-hidden flex flex-col">
+      {/* Camera Status Header */}
+      <div className="flex items-center justify-between gap-3 px-3 sm:px-5 py-2 bg-white border-b border-[#E5E7EB]">
+        <div className="flex items-center gap-2 text-xs font-medium text-[#171717] min-w-0">
+          {isLive ? (
+            <Camera className="w-4 h-4 text-[#16A34A] shrink-0" aria-hidden="true" />
+          ) : (
+            <CameraOff className="w-4 h-4 text-[#737373] shrink-0" aria-hidden="true" />
+          )}
+          <span className="truncate">
+            {isOffline
+              ? 'Offline · Local OCR Only'
+              : cameraState === 'active'
+                ? 'Auto-Scan Active'
+                : cameraState === 'starting'
+                  ? 'Camera Starting'
+                  : cameraState === 'stopped'
+                    ? 'Camera Stopped'
+                    : 'Camera Inactive'}
+          </span>
+          {zoomNotice && isLive && (
+            <span className="hidden sm:inline text-[11px] text-[#52525B] truncate">
+              · {zoomNotice}
+            </span>
+          )}
+          {focusState?.phase === 'locked' && isLive ? (
+            <span className="hidden sm:inline text-[11px] text-amber-600 font-semibold truncate">
+              · {focusState.modeLabel ?? 'AF Locked'}
+            </span>
+          ) : supportsTapFocus && isLive ? (
+            <span className="hidden sm:inline text-[11px] text-[#6D5DFB] truncate">
+              · Double-tap preview to focus{focusCapabilities.supportsFocusLock ? ' & lock' : ''}
+            </span>
+          ) : null}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            analyzeAbortRef.current?.abort();
+            stopTracks();
+            onExit();
+          }}
+          className="min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F7F8FA] transition-colors whitespace-nowrap shrink-0"
+        >
+          Stop &amp; Exit
+        </button>
+      </div>
+
+      {/* Full-Width Camera Preview (.continuous-scanner-video) */}
+      <div
+        ref={viewportContainerRef}
+        onPointerUp={handlePreviewPointerUp}
+        className="continuous-scanner-video relative w-full h-[84dvh] sm:h-[86dvh] lg:h-[88dvh] portrait:h-[90dvh] min-h-[420px] portrait:min-h-[640px] lg:min-h-[660px] bg-[#111827] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none"
+      >
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          onResize={(e) => {
+            const v = e.currentTarget;
+            if (v.videoWidth > 16 && v.videoHeight > 16) {
+              setVideoDimensions({ w: v.videoWidth, h: v.videoHeight });
+              updateDiag({ videoResolution: `${v.videoWidth}x${v.videoHeight}` });
+            }
+          }}
+          style={{
+            transform:
+              digitalZoomScale > 1.001
+                ? `scale(${digitalZoomScale.toFixed(4)})`
+                : undefined,
+            transformOrigin: 'center center',
+          }}
+          aria-label="Continuous practice scanner live camera preview"
+          className={`w-full h-full object-cover bg-[#111827] will-change-transform transition-transform ${
+            isScrubbingZoom ? 'duration-0' : 'duration-200 ease-out'
+          } ${isLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+        />
+
+        {/* iPhone-Style Double-Tap Focus Square & Focus Lock Indicator */}
+        {focusState && isLive && (() => {
+          const vw = viewportContainerRef.current?.clientWidth || 360;
+          const vh = viewportContainerRef.current?.clientHeight || 540;
+          const clampedX = Math.max(44, Math.min(vw - 44, focusState.x));
+          const clampedY = Math.max(44, Math.min(vh - 76, focusState.y));
+          const isYellow = focusState.phase === 'focusing' || focusState.phase === 'locked';
+
+          return (
+            <div
+              key={focusState.key}
+              style={{ left: clampedX, top: clampedY }}
+              className="absolute -translate-x-1/2 -translate-y-1/2 z-30 flex flex-col items-center gap-1.5 pointer-events-none"
+            >
+              {/* Focus Square */}
+              <div
+                aria-hidden="true"
+                className={`relative w-16 h-16 border-[1.75px] transition-colors duration-200 ${
+                  focusState.phase === 'focusing'
+                    ? 'border-[#FACC15] animate-focus-acquire shadow-[0_0_0_1px_rgba(0,0,0,0.35)]'
+                    : focusState.phase === 'locked'
+                      ? 'border-[#FACC15] shadow-[0_0_14px_rgba(250,204,21,0.45)]'
+                      : focusState.phase === 'auto-settled'
+                        ? 'border-white/90 shadow-[0_0_10px_rgba(0,0,0,0.4)]'
+                        : 'border-white/75 border-dashed opacity-85'
+                }`}
+              >
+                {/* Reticle Midpoint Ticks */}
+                <span className={`absolute top-0 left-1/2 -translate-x-1/2 w-[1.5px] h-1.5 ${isYellow ? 'bg-[#FACC15]' : 'bg-white/90'}`} />
+                <span className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-[1.5px] h-1.5 ${isYellow ? 'bg-[#FACC15]' : 'bg-white/90'}`} />
+                <span className={`absolute left-0 top-1/2 -translate-y-1/2 h-[1.5px] w-1.5 ${isYellow ? 'bg-[#FACC15]' : 'bg-white/90'}`} />
+                <span className={`absolute right-0 top-1/2 -translate-y-1/2 h-[1.5px] w-1.5 ${isYellow ? 'bg-[#FACC15]' : 'bg-white/90'}`} />
+              </div>
+
+              {/* Status / Lock Badge */}
+              {focusState.phase === 'focusing' && (
+                <span className="px-2 py-0.5 rounded bg-black/75 text-[#FACC15] text-[10px] font-semibold tracking-wide uppercase shadow">
+                  Focusing...
+                </span>
+              )}
+
+              {focusState.phase === 'locked' && (
+                <div className="pointer-events-auto flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FACC15] text-[#111827] text-[10px] font-bold tracking-wide uppercase shadow">
+                    <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                    <span>{focusState.modeLabel ?? 'AF Locked'}</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-focus-control="true"
+                    onPointerUp={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleUnlockFocus();
+                    }}
+                    aria-label="Unlock camera focus"
+                    className="min-h-[28px] inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/80 hover:bg-black text-white text-[10px] font-medium border border-white/25 shadow transition-colors"
+                  >
+                    <Unlock className="w-2.5 h-2.5" aria-hidden="true" />
+                    <span>Unlock</span>
+                  </button>
+                </div>
+              )}
+
+              {focusState.phase === 'auto-settled' && (
+                <span className="px-2 py-0.5 rounded bg-black/75 text-white text-[10px] font-medium shadow">
+                  Focused (Auto)
+                </span>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Blur / Out-of-Focus Warning Overlay */}
+        {isLive && isBlurry && (
+          <div className="absolute top-4 inset-x-4 z-20 flex justify-center pointer-events-none">
+            <div className="rounded-xl bg-black/75 backdrop-blur-md px-3.5 py-1.5 border border-amber-400/40 text-white text-xs font-medium flex items-center gap-2 shadow-lg animate-pulse">
+              <span className="w-2 h-2 rounded-full bg-[#F59E0B]" aria-hidden="true" />
+              <span>
+                {supportsTapFocus
+                  ? 'Image blurry or out of focus · Double-tap to focus or hold steady'
+                  : 'Image blurry or out of focus · Hold steady or adjust camera distance'}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Motion / Stability Warning Overlay */}
+        {isLive && isMotionUnstable && !isBlurry && (
+          <div className="absolute top-4 inset-x-4 z-20 flex justify-center pointer-events-none">
+            <div className="rounded-xl bg-black/75 backdrop-blur-md px-3.5 py-1.5 border border-white/20 text-white text-xs font-medium flex items-center gap-2 shadow-lg animate-pulse">
+              <span className="w-2 h-2 rounded-full bg-[#EAB308]" aria-hidden="true" />
+              <span>Camera moving · Hold steady over question</span>
+            </div>
+          </div>
+        )}
+
+        {/* Transient Focus Feedback Notification */}
+        {focusNotice && (
+          <div className="absolute top-14 inset-x-4 z-20 flex justify-center pointer-events-none">
+            <div className="rounded-xl bg-black/80 backdrop-blur-md px-3 py-1.5 border border-white/20 text-white text-xs font-medium shadow-md text-center">
+              {focusNotice}
+            </div>
+          </div>
+        )}
+
+        {/* Compact Status Panel (Only OCR Confidence % and Image Quality %) */}
+        {isLive && (
+          <div
+            aria-label="Live image quality and OCR confidence"
+            className="pointer-events-none absolute bottom-2.5 right-2.5 z-20 inline-flex items-center gap-2 rounded-lg bg-black/65 backdrop-blur-sm border border-white/15 px-2.5 py-1 text-[11px] text-white shadow-sm"
+          >
+            <span className="inline-flex items-center gap-1 font-mono-tabular">
+              <span className="text-white/75">Image Quality</span>
+              <span
+                className={`font-semibold ${
+                  liveImageQuality >= 70
+                    ? 'text-[#4ADE80]'
+                    : liveImageQuality >= 45
+                      ? 'text-[#FACC15]'
+                      : 'text-[#F87171]'
+                }`}
+              >
+                {liveImageQuality}%
+              </span>
+            </span>
+            <span className="w-px h-3 bg-white/20" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1 font-mono-tabular">
+              <span className="text-white/75">OCR Confidence</span>
+              <span
+                className={`font-semibold ${
+                  liveOcrConfidence >= 75
+                    ? 'text-[#4ADE80]'
+                    : liveOcrConfidence >= 50
+                      ? 'text-[#FACC15]'
+                      : 'text-[#F87171]'
+                }`}
+              >
+                {liveOcrConfidence}%
+              </span>
+            </span>
+          </div>
+        )}
+
+        {/* Camera Permission / Unavailable / Stopped Fallback */}
+        {!isLive && (
+          <div
+            data-testid="camera-fallback-panel"
+            data-camera-state={cameraState}
+            data-permission-state={permissionState}
+            className="absolute inset-0 z-10 flex items-center justify-center p-4 bg-[#F7F8FA]"
+          >
+            <div className="w-full max-w-md rounded-xl border border-[#E5E7EB] bg-white p-4 sm:p-5 text-center space-y-3 shadow-xs">
+              <div className="mx-auto w-10 h-10 rounded-xl bg-[#F7F8FA] border border-[#E5E7EB] flex items-center justify-center text-[#171717]">
+                {cameraState === 'starting' ? (
+                  <RefreshCw className="w-5 h-5 animate-spin text-[#6D5DFB]" aria-hidden="true" />
+                ) : (
+                  <CameraOff className="w-5 h-5" aria-hidden="true" />
+                )}
+              </div>
+
+              {(() => {
+                const startCopy = resolveCameraStartingCopy(
+                  permissionState,
+                  permissionGrantedSessionRef.current
+                );
+                return (
+                  <div className="space-y-1.5">
+                    <h2 className="text-sm font-semibold text-[#171717]">
+                      {cameraState === 'starting'
+                        ? startCopy.title
+                        : cameraState === 'permission-denied'
+                          ? 'Camera Permission Required'
+                          : cameraState === 'stopped'
+                            ? 'Camera Stopped'
+                            : cameraState === 'interrupted'
+                              ? 'Camera Paused'
+                              : cameraState === 'in-use'
+                                ? 'Camera In Use'
+                                : 'Camera Unavailable'}
+                    </h2>
+                    <p className="text-xs text-[#52525B] leading-relaxed">
+                      {cameraState === 'starting' ? startCopy.subtitle : cameraError}
+                    </p>
+                    {cameraState !== 'starting' && cameraSettingsSteps.length > 0 && (
+                      <ol className="text-left text-[11px] text-[#52525B] bg-[#F7F8FA] border border-[#E5E7EB] rounded-lg px-3 py-2 space-y-1 list-decimal list-inside">
+                        {cameraSettingsSteps.map((step, idx) => (
+                          <li key={idx} className="leading-snug">
+                            {step}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                );
+              })()}
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                {cameraState !== 'starting' && cameraState !== 'unsupported' && (
+                  <button
+                    type="button"
+                    onClick={() => void startCameraStream({ forceRestart: true })}
+                    className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#6D5DFB] hover:bg-[#5B4CE6] text-white text-xs font-medium transition-colors whitespace-nowrap"
+                  >
+                    <Camera className="w-4 h-4" aria-hidden="true" />
+                    {cameraState === 'stopped'
+                      ? 'Start Camera'
+                      : cameraState === 'interrupted'
+                        ? 'Resume Camera'
+                        : 'Retry Camera'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] text-[#171717] text-xs font-medium transition-colors whitespace-nowrap"
+                >
+                  <Upload className="w-4 h-4" aria-hidden="true" />
+                  Scan Image File
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Smooth 0.5x–3.0x Camera Zoom Lens Panel (Placed Below Camera Preview) */}
+      <div className="bg-[#F7F8FA] border-t border-[#E5E7EB] px-3 sm:px-4 py-2 flex flex-col gap-1.5">
+        {zoomNotice && isLive && (
+          <p className="sm:hidden text-[11px] font-medium text-[#52525B] text-center truncate">
+            {zoomNotice}
+          </p>
+        )}
+
+        <div className="w-full max-w-2xl mx-auto flex flex-col gap-1.5">
+          {/* Selectable Zoom Presets */}
+          <div
+            role="group"
+            aria-label="Camera zoom presets"
+            className="flex items-center justify-start sm:justify-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            {CAMERA_ZOOM_PRESETS.map((preset) => {
+              const active = Math.abs(zoomLevel - preset) < 0.025;
+              const label = formatZoomLabel(preset);
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => handleSelectZoomPreset(preset)}
+                  disabled={isSwitchingZoom}
+                  aria-pressed={active}
+                  aria-label={`Set camera zoom to ${label}`}
+                  className={`min-h-[34px] px-2.5 rounded-full text-[11px] font-semibold font-mono-tabular transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5DFB] ${
+                    active
+                      ? 'bg-[#6D5DFB] text-white shadow-sm'
+                      : 'bg-white border border-[#E5E7EB] text-[#171717] hover:bg-[#EFEFFD] hover:border-[#6D5DFB]/40'
+                  } disabled:opacity-60`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Precision Slider + Active Zoom Level Readout */}
+          <div className="flex items-center gap-2.5 px-0.5">
+            <span
+              aria-live="polite"
+              className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#171717] text-white text-[11px] font-bold font-mono-tabular shrink-0"
+            >
+              {formatZoomLabel(zoomLevel)}
+            </span>
+
+            <span className="text-[10px] text-[#52525B] font-mono-tabular shrink-0 hidden sm:inline">
+              0.5×
+            </span>
+
+            <input
+              type="range"
+              min={MIN_CAMERA_ZOOM}
+              max={MAX_CAMERA_ZOOM}
+              step={0.05}
+              value={zoomLevel}
+              disabled={isSwitchingZoom}
+              onChange={(e) => handleZoomSliderInput(Number(e.target.value))}
+              onPointerUp={handleZoomSliderCommit}
+              onTouchEnd={handleZoomSliderCommit}
+              onKeyUp={handleZoomSliderCommit}
+              aria-label="Fine-tune camera zoom from 0.5x to 3.0x"
+              aria-valuetext={formatZoomLabel(zoomLevel)}
+              className="w-full h-7 accent-[#6D5DFB] cursor-pointer touch-pan-x"
+            />
+
+            <span className="text-[10px] text-[#52525B] font-mono-tabular shrink-0 hidden sm:inline">
+              3.0×
+            </span>
+
+            {isLive && (
+              <span className="text-[10px] text-[#52525B] font-medium shrink-0 hidden sm:inline">
+                {zoomSourceKind === 'hybrid'
+                  ? 'Hybrid'
+                  : zoomSourceKind === 'digital'
+                    ? 'Digital'
+                    : zoomSourceKind === 'multi-lens'
+                      ? 'Ultra-Wide'
+                      : 'Native'}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Hidden Fallback File Input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        onChange={(e) => void handleFallbackUpload(e)}
+        className="sr-only"
+        aria-label="Scan practice image file"
+      />
+
+      {/* Primary Camera Controls (Zero Overlap with Video Preview, >=44px Mobile Hitboxes) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 bg-white border-t border-[#E5E7EB]">
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={handleStopOrStartCamera}
+            disabled={cameraState === 'starting'}
+            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#171717] text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            {isLive ? (
+              <>
+                <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                <span>Stop</span>
+              </>
+            ) : (
+              <>
+                <Camera className="w-4 h-4" aria-hidden="true" />
+                <span>Start</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={handleManualPickNow}
+            disabled={!isLive || isAnalyzing}
+            aria-label="Scan current frame immediately"
+            title="Scan current frame immediately"
+            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#171717] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            <ScanLine className="w-4 h-4" aria-hidden="true" />
+            <span className="hidden sm:inline">Scan Frame</span>
+          </button>
+
+          {torchSupported && (
+            <button
+              type="button"
+              onClick={() => void handleToggleTorch()}
+              disabled={!isLive}
+              aria-label={torchEnabled ? 'Turn off flashlight' : 'Turn on flashlight'}
+              aria-pressed={torchEnabled}
+              title={torchEnabled ? 'Turn off flashlight' : 'Turn on flashlight'}
+              className={`min-w-[44px] min-h-[44px] inline-flex items-center justify-center px-3 rounded-xl border transition-colors shrink-0 ${
+                torchEnabled
+                  ? 'border-[#6D5DFB] bg-[#6D5DFB]/10 text-[#6D5DFB]'
+                  : 'border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] text-[#171717]'
+              }`}
+            >
+              <Flashlight className="w-4 h-4" aria-hidden="true" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleSwitchCamera()}
+            disabled={!isLive}
+            aria-label="Switch camera"
+            title="Switch camera"
+            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center px-3 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#171717] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            <SwitchCamera className="w-4 h-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            aria-label="Upload image file"
+            title="Upload image file"
+            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center px-3 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] text-[#171717] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

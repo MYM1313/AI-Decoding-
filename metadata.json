@@ -1,0 +1,10 @@
+{
+  "name": "Remix Remix Remix Remix Remix Remix AI Study Vision",
+  "description": "Mobile-first intelligent visual study assistant for scanning practice questions and generating structured AI answers and explanations.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
