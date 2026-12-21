@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
-import { Check, Columns2, Rows2 } from 'lucide-react';
+import { useState } from 'react';
+import { Check } from 'lucide-react';
 import { isMatchingCorrectOption } from '../utils/companionAlerts';
 import {
   arrangeOptionsForLayout,
-  hasExplicitOptionLabels,
   resolveEffectiveOptionLayout,
   type OptionDisplayLayout,
 } from '../utils/optionLayout';
@@ -37,7 +36,7 @@ export function McqOptionsGrid({
   options,
   correctOption,
   answer,
-  preferredLayout = 'vertical-pairs',
+  preferredLayout = 'horizontal-pairs',
   onLayoutChange,
   ariaLabel = 'Answer options',
   variant = 'scanner',
@@ -46,12 +45,7 @@ export function McqOptionsGrid({
   uncertainBadge = false,
   showLayoutToggle = true,
 }: McqOptionsGridProps) {
-  const cardOverride = undefined;
-  const setCardOverride = (_layout: OptionDisplayLayout | null) => {
-    // Persistent user override stored or handled via state
-  };
   const [overrideState, setOverrideState] = useState<OptionDisplayLayout | null>(null);
-  const effectiveOverride = overrideState;
   const handleSelectLayout = (next: OptionDisplayLayout) => {
     setOverrideState(next);
     onLayoutChange?.(next);
@@ -64,77 +58,58 @@ export function McqOptionsGrid({
   const effectiveLayout = resolveEffectiveOptionLayout({
     options,
     preferredLayout,
-    cardOverrideLayout: effectiveOverride,
+    cardOverrideLayout: overrideState,
   });
 
   const slots = arrangeOptionsForLayout(options, effectiveLayout);
-  const unlabeledDefault = !hasExplicitOptionLabels(options);
   const isCompanion = variant === 'companion';
   const isHistory = variant === 'history';
+  const isStacked = effectiveLayout === 'stacked';
 
   return (
     <div className="space-y-2" data-testid="mcq-options-container" data-layout={effectiveLayout}>
       {showLayoutToggle && options.length >= 2 && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span
-            className={`text-[11px] font-medium ${
-              isCompanion
-                ? 'text-[#52525B] dark:text-[#A1A1AA]'
-                : 'text-[#52525B]'
-            }`}
-          >
-            {effectiveLayout === 'vertical-pairs'
-              ? 'Layout 1 · Vertical pairs'
-              : 'Layout 2 · Horizontal pairs'}
-            {unlabeledDefault && cardOverride === null ? ' (default)' : ''}
-          </span>
-
-          <div
-            role="group"
-            aria-label="Multiple-choice option layout"
-            className={`inline-flex items-center rounded-lg border p-0.5 ${
-              isCompanion
-                ? 'border-[#CBD5E1] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#18181B]'
-                : 'border-[#E5E7EB] bg-[#F7F8FA]'
-            }`}
-          >
+        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#71717A] px-0.5">
+          <span className="font-medium text-[#71717A]">Options placement</span>
+          <div className="inline-flex items-center gap-1 bg-[#F1F3F5] rounded-lg p-0.5">
             <button
               type="button"
-              data-testid="layout-btn-vertical"
-              aria-pressed={effectiveLayout === 'vertical-pairs'}
-              onClick={() => handleSelectLayout('vertical-pairs')}
-              className={`min-h-[28px] inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                effectiveLayout === 'vertical-pairs'
-                  ? isCompanion
-                    ? 'bg-[#3730A3] text-white'
-                    : 'bg-[#6D5DFB] text-white'
-                  : isCompanion
-                    ? 'text-[#3F3F46] dark:text-[#D4D4D8] hover:bg-white dark:hover:bg-[#27272A]'
-                    : 'text-[#52525B] hover:bg-white'
+              onClick={() => handleSelectLayout('horizontal-pairs')}
+              aria-label="2 by 2 horizontal reading order layout"
+              className={`px-2 py-0.5 rounded-md text-[11px] transition-colors whitespace-nowrap ${
+                effectiveLayout === 'horizontal-pairs'
+                  ? 'bg-white text-[#171717] font-semibold shadow-xs'
+                  : 'text-[#71717A] hover:text-[#171717]'
               }`}
-              title="Layout 1: A top-left, B below A, C right of A, D below C"
+              title="A, B on row 1; C, D on row 2 (standard reading order)"
             >
-              <Columns2 className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span>Vertical</span>
+              2×2 (A B / C D)
             </button>
             <button
               type="button"
-              data-testid="layout-btn-horizontal"
-              aria-pressed={effectiveLayout === 'horizontal-pairs'}
-              onClick={() => handleSelectLayout('horizontal-pairs')}
-              className={`min-h-[28px] inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                effectiveLayout === 'horizontal-pairs'
-                  ? isCompanion
-                    ? 'bg-[#3730A3] text-white'
-                    : 'bg-[#6D5DFB] text-white'
-                  : isCompanion
-                    ? 'text-[#3F3F46] dark:text-[#D4D4D8] hover:bg-white dark:hover:bg-[#27272A]'
-                    : 'text-[#52525B] hover:bg-white'
+              onClick={() => handleSelectLayout('stacked')}
+              aria-label="Stacked single-column list layout"
+              className={`px-2 py-0.5 rounded-md text-[11px] transition-colors whitespace-nowrap ${
+                effectiveLayout === 'stacked'
+                  ? 'bg-white text-[#171717] font-semibold shadow-xs'
+                  : 'text-[#71717A] hover:text-[#171717]'
               }`}
-              title="Layout 2: A top-left, B right of A, C below A, D below B"
+              title="Single-column vertical stack (A, B, C, D)"
             >
-              <Rows2 className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span>Horizontal</span>
+              List
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectLayout('vertical-pairs')}
+              aria-label="2-column vertical pairs layout"
+              className={`px-2 py-0.5 rounded-md text-[11px] transition-colors whitespace-nowrap ${
+                effectiveLayout === 'vertical-pairs'
+                  ? 'bg-white text-[#171717] font-semibold shadow-xs'
+                  : 'text-[#71717A] hover:text-[#171717]'
+              }`}
+              title="A, B left column; C, D right column"
+            >
+              Columns
             </button>
           </div>
         </div>
@@ -143,7 +118,11 @@ export function McqOptionsGrid({
       <ul
         aria-label={ariaLabel}
         data-option-layout={effectiveLayout}
-        className="grid grid-cols-2 gap-2 items-stretch"
+        className={
+          isStacked
+            ? 'grid grid-cols-1 gap-2 items-stretch'
+            : 'grid grid-cols-2 gap-2 items-stretch'
+        }
       >
         {slots.map((slot) => {
           const isCorrect = isMatchingCorrectOption(
@@ -152,19 +131,21 @@ export function McqOptionsGrid({
             correctOption,
             answer
           );
-          const colClass = COL_CLASS_MAP[slot.col];
-          const rowClass = ROW_CLASS_MAP[slot.row] ?? '';
+          const colClass = isStacked ? 'col-start-1' : COL_CLASS_MAP[slot.col];
+          const rowClass = isStacked ? '' : (ROW_CLASS_MAP[slot.row] ?? '');
 
-          const cardTone = isCompanion
-            ? isCorrect
-              ? 'border-2 border-[#059669] dark:border-[#10B981] bg-[#DCFCE7] dark:bg-[#052E16] text-[#064E3B] dark:text-[#FAFAFA] font-semibold'
-              : 'border-[#CBD5E1] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#18181B] text-[#09090B] dark:text-[#F4F4F5]'
-            : isHistory
-              ? isCorrect
-                ? 'border-[#16A34A]/45 bg-[#16A34A]/10 text-[#171717] font-medium'
-                : 'border-[#E5E7EB] bg-white text-[#52525B]'
-              : isCorrect
-                ? 'border-[#16A34A]/40 bg-[#16A34A]/10 text-[#171717] font-medium'
+          const cardTone = isCorrect
+            ? uncertainBadge
+              ? 'border-2 border-[#D97706] dark:border-[#F59E0B] bg-[#FEF3C7] dark:bg-[#451A03] text-[#78350F] dark:text-[#FEF3C7] font-semibold'
+              : isCompanion
+                ? 'border-2 border-[#059669] dark:border-[#10B981] bg-[#DCFCE7] dark:bg-[#052E16] text-[#064E3B] dark:text-[#FAFAFA] font-semibold'
+                : isHistory
+                  ? 'border-[#16A34A]/45 bg-[#16A34A]/10 text-[#171717] font-medium'
+                  : 'border-[#16A34A]/40 bg-[#16A34A]/10 text-[#171717] font-medium'
+            : isCompanion
+              ? 'border-[#CBD5E1] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#18181B] text-[#09090B] dark:text-[#F4F4F5]'
+              : isHistory
+                ? 'border-[#E5E7EB] bg-white text-[#52525B]'
                 : 'border-[#E5E7EB] bg-[#F7F8FA] text-[#52525B]';
 
           const textSize =
@@ -180,6 +161,7 @@ export function McqOptionsGrid({
               data-option-label={slot.sourceLabel ?? ''}
               data-layout-slot={slot.slotId}
               data-correct={isCorrect ? 'true' : 'false'}
+              data-uncertain={isCorrect && uncertainBadge ? 'true' : 'false'}
               className={`${colClass} ${rowClass} min-w-0 h-full rounded-xl px-3 py-2 border flex items-start justify-between gap-2 ${cardTone}`}
             >
               <span
@@ -188,7 +170,13 @@ export function McqOptionsGrid({
                 {slot.rawText}
               </span>
               {showCorrectBadge && isCorrect && (
-                <span className="inline-flex items-center gap-1 rounded bg-[#059669] dark:bg-[#10B981] px-1.5 py-0.5 text-[11px] font-bold text-white dark:text-[#09090B] shrink-0">
+                <span
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold shrink-0 ${
+                    uncertainBadge
+                      ? 'bg-[#D97706] dark:bg-[#F59E0B] text-white dark:text-[#09090B]'
+                      : 'bg-[#059669] dark:bg-[#10B981] text-white dark:text-[#09090B]'
+                  }`}
+                >
                   <Check className="w-3 h-3 shrink-0" aria-hidden="true" />
                   <span>{uncertainBadge ? 'Possible' : 'Correct'}</span>
                 </span>

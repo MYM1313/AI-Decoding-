@@ -13,7 +13,7 @@ import {
   areDistinctPracticeQuestions,
   parseMcqFromOcr,
 } from '../utils/mcqParser';
-import { parseNvidiaAnalyzeResponse } from '../../server/nvidiaService';
+import { parseNaraRouterAnalyzeResponse } from '../../server/naraRouterService';
 import type { ParsedMcqQuestion } from '../types/study';
 
 export interface MetricFraction {
@@ -199,7 +199,7 @@ export function evaluateAdvancedDataset(
   let abstentionCount = 0;
 
   for (const sc of solverCases) {
-    const res = parseNvidiaAnalyzeResponse(sc.simulatedCompletion, sc.payload, sc.hasImage);
+    const res = parseNaraRouterAnalyzeResponse(sc.simulatedCompletion, sc.payload, sc.hasImage);
     const isFlaggedUncertain =
       res.isIncomplete || Boolean(res.ambiguity.trim()) || res.confidence <= 0.65;
     const isAbstained =

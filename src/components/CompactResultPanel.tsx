@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,7 +14,10 @@ import type {
   PracticeResultRecord,
   ScannerPipelineStatus,
 } from '../types/study';
+import { validatePracticeTextSubmission } from '../utils/questionValidation';
+import { resolveAlignedCorrectOption } from '../utils/companionAlerts';
 import { McqOptionsGrid } from './McqOptionsGrid';
+import { VoiceAnswerPanel } from './VoiceAnswerPanel';
 
 interface CompactResultPanelProps {
   status: ScannerPipelineStatus;
@@ -50,7 +53,7 @@ const STATUS_BADGE_LABELS: Record<ScannerPipelineStatus, string> = {
   'limit-reached': 'Session cap reached',
   offline: 'Offline',
   'network-error': 'Network error',
-  'quota-exceeded': 'API quota exceeded',
+  'quota-exceeded': 'AI tokens over',
   paused: 'Paused',
   error: 'Retry available',
 };
@@ -72,7 +75,6 @@ function isWarningOrErrorStatus(status: ScannerPipelineStatus): boolean {
     status === 'limit-reached' ||
     status === 'offline' ||
     status === 'network-error' ||
-    status === 'quota-exceeded' ||
     status === 'error'
   );
 }
@@ -92,18 +94,23 @@ export function CompactResultPanel({
   const [draftQuestion, setDraftQuestion] = useState('');
   const [draftOptionsText, setDraftOptionsText] = useState('');
   const [userEditedDraft, setUserEditedDraft] = useState(false);
+  const [validationMessage, setValidationMessage] = useState<string | null>(null);
+  const submitClickLockRef = useRef(false);
+  const retryClickLockRef = useRef(false);
 
   useEffect(() => {
     if (!parsedQuestion) return;
     if (userEditedDraft) return;
     setDraftQuestion(parsedQuestion.question || parsedQuestion.rawText || '');
     setDraftOptionsText(parsedQuestion.options.join('\n'));
+    setValidationMessage(null);
   }, [parsedQuestion, userEditedDraft]);
 
   useEffect(() => {
     if ((status === 'completed' || status === 'locked-waiting-next') && result) {
       setUserEditedDraft(false);
       setIsEditing(false);
+      setValidationMessage(null);
     }
   }, [status, result]);
 
@@ -115,14 +122,32 @@ export function CompactResultPanel({
     status === 'preparing-explanation' ||
     status === 'capturing-frame';
 
+  useEffect(() => {
+    if (!isBusy) {
+      submitClickLockRef.current = false;
+      retryClickLockRef.current = false;
+    }
+  }, [isBusy, result, error]);
+
   const handleManualSubmit = () => {
+    if (isBusy || submitClickLockRef.current) return;
     const cleanQuestion = draftQuestion.trim();
-    if (cleanQuestion.length < 6) return;
     const options = draftOptionsText
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
 
+    const validation = validatePracticeTextSubmission({
+      question: cleanQuestion,
+      options,
+    });
+    if (!validation.valid) {
+      setValidationMessage(validation.reason);
+      return;
+    }
+
+    setValidationMessage(null);
+    submitClickLockRef.current = true;
     const formattedManualTranscript = [cleanQuestion, ...options].join('\n');
 
     setUserEditedDraft(false);
@@ -134,6 +159,18 @@ export function CompactResultPanel({
         ? formattedManualTranscript
         : parsedQuestion?.rawText || cleanQuestion,
     });
+    setTimeout(() => {
+      submitClickLockRef.current = false;
+    }, 500);
+  };
+
+  const handleRetryClick = () => {
+    if (!onRetryAnalyze || isBusy || retryClickLockRef.current) return;
+    retryClickLockRef.current = true;
+    onRetryAnalyze();
+    setTimeout(() => {
+      retryClickLockRef.current = false;
+    }, 500);
   };
 
   return (
@@ -196,10 +233,10 @@ export function CompactResultPanel({
         <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 space-y-2.5">
           <p className="text-xs sm:text-sm text-rose-700">{error}</p>
           {onRetryAnalyze &&
-            (draftQuestion.trim().length >= 6 || parsedQuestion?.isValidPracticeQuestion) && (
+            (draftQuestion.trim().length >= 4 || parsedQuestion?.isValidPracticeQuestion) && (
               <button
                 type="button"
-                onClick={onRetryAnalyze}
+                onClick={handleRetryClick}
                 disabled={isBusy}
                 className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#6D5DFB] hover:bg-[#5B4CE6] disabled:opacity-50 text-white text-xs font-medium transition-colors whitespace-nowrap"
               >
@@ -251,6 +288,7 @@ export function CompactResultPanel({
               value={draftQuestion}
               onChange={(e) => {
                 setUserEditedDraft(true);
+                setValidationMessage(null);
                 setDraftQuestion(e.target.value);
               }}
               placeholder="Enter or fix the recognized question..."
@@ -271,6 +309,7 @@ export function CompactResultPanel({
               value={draftOptionsText}
               onChange={(e) => {
                 setUserEditedDraft(true);
+                setValidationMessage(null);
                 setDraftOptionsText(e.target.value);
               }}
               placeholder={'A. First choice\nB. Second choice\nC. Third choice\nD. Fourth choice'}
@@ -278,11 +317,20 @@ export function CompactResultPanel({
             />
           </div>
 
+          {validationMessage && (
+            <p
+              role="alert"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+            >
+              {validationMessage}
+            </p>
+          )}
+
           <div className="flex justify-end">
             <button
               type="button"
               onClick={handleManualSubmit}
-              disabled={isBusy || draftQuestion.trim().length < 6}
+              disabled={isBusy}
               className="min-h-[42px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6D5DFB] hover:bg-[#5B4CE6] disabled:opacity-45 text-white text-xs font-semibold transition-colors whitespace-nowrap"
             >
               <Send className="w-3.5 h-3.5" aria-hidden="true" />
@@ -326,9 +374,19 @@ export function CompactResultPanel({
                   ? ` · OCR ${Math.round(result.ocrConfidence * 100)}%`
                   : ''}
               </span>
-              <span className="inline-flex items-center gap-1 font-mono-tabular">
-                <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                {result.processingDurationMs} ms
+              <span className="inline-flex items-center gap-2 font-mono-tabular">
+                {result.apiKeyLabel && (
+                  <span
+                    className="px-1.5 py-0.5 rounded border border-[#E5E7EB] bg-[#F7F8FA] text-[10px] font-semibold uppercase tracking-wide text-[#52525B]"
+                    title={result.modelUsed ? `Model: ${result.modelUsed}` : undefined}
+                  >
+                    {result.apiKeyLabel}
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                  {result.processingDurationMs} ms
+                </span>
               </span>
             </div>
             <p className="text-sm font-medium text-[#171717] leading-relaxed whitespace-pre-wrap">
@@ -341,6 +399,13 @@ export function CompactResultPanel({
                 answer={result.answer}
                 ariaLabel="Answer options"
                 variant="compact"
+                showCorrectBadge
+                uncertainBadge={Boolean(
+                  result.isIncomplete ||
+                    result.ambiguity ||
+                    result.confidence <= 0.55 ||
+                    result.verification?.abstained
+                )}
               />
             )}
           </div>
@@ -349,11 +414,26 @@ export function CompactResultPanel({
 
           {/* Answer Option + Answer Text */}
           <div className="flex items-start gap-3">
-            {result.correctOption && result.correctOption !== 'N/A' && (
-              <div className="w-9 h-9 rounded-xl bg-[#16A34A]/10 border border-[#16A34A]/25 text-[#16A34A] font-display font-bold text-sm flex items-center justify-center shrink-0">
-                {result.correctOption}
-              </div>
-            )}
+            {(() => {
+              const resolvedCode = resolveAlignedCorrectOption(
+                result.options,
+                result.correctOption,
+                result.answer
+              );
+              return resolvedCode && resolvedCode !== 'N/A' ? (
+                <div
+                  className={`w-9 h-9 rounded-xl font-display font-bold text-sm flex items-center justify-center shrink-0 border ${
+                    result.isIncomplete ||
+                    Boolean(result.ambiguity) ||
+                    result.confidence <= 0.55
+                      ? 'bg-amber-100 border-amber-400 text-amber-800'
+                      : 'bg-[#16A34A]/10 border-[#16A34A]/25 text-[#16A34A]'
+                  }`}
+                >
+                  {resolvedCode}
+                </div>
+              ) : null;
+            })()}
             <div className="min-w-0 space-y-0.5">
               <p
                 className={`text-xs font-medium ${
@@ -365,9 +445,9 @@ export function CompactResultPanel({
                 }`}
               >
                 {result.verification?.abstained || result.correctOption === 'N/A'
-                  ? 'Abstained — Verification or Source Context Required'
+                  ? 'Low Confidence — Possible Answer (Verify Source)'
                   : result.isIncomplete || result.confidence <= 0.55
-                    ? 'Verification Required — Tentative Answer'
+                    ? 'Low Confidence — Highlighted Answer'
                     : result.ambiguity
                       ? 'Answer (Review Warning Above)'
                       : result.verification?.verified
@@ -414,6 +494,8 @@ export function CompactResultPanel({
               />
             </div>
           </div>
+
+          <VoiceAnswerPanel result={result} />
         </div>
       ) : !isEditing ? (
         <div className="py-4 text-center space-y-1">

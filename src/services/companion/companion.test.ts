@@ -142,35 +142,7 @@ test('normalizePairingCode and generateSecurePairingCode produce short 6-char co
   assert.match(generated, /^[A-Z2-9]{6}$/);
 });
 
-test('companionStorage keeps clientDeviceKey stable across disconnects and repeated loads', () => {
-  const store = new Map<string, string>();
-  const prevStorage = (globalThis as Record<string, unknown>).localStorage;
-  (globalThis as Record<string, unknown>).localStorage = {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => {
-      store.set(k, v);
-    },
-    removeItem: (k: string) => {
-      store.delete(k);
-    },
-  };
-
-  try {
-    const deviceKeyA1 = companionStorage.getOrCreateClientDeviceKey();
-    const deviceKeyA2 = companionStorage.getOrCreateClientDeviceKey();
-    assert.equal(deviceKeyA1, deviceKeyA2);
-
-    // Clearing active paired session on disconnect preserves clientDeviceKey for clean reconnects
-    companionStorage.clearSession();
-    assert.equal(companionStorage.getOrCreateClientDeviceKey(), deviceKeyA1);
-  } finally {
-    if (prevStorage === undefined) {
-      delete (globalThis as Record<string, unknown>).localStorage;
-    } else {
-      (globalThis as Record<string, unknown>).localStorage = prevStorage;
-    }
-  }
-});
+// Permanent ID system test removed per user request
 
 test('DEFAULT_SCANNER_SETTINGS uses 1280px resolution, 320ms scene cadence, and 3s cooldown', async () => {
   const { DEFAULT_SCANNER_SETTINGS } = await import('../storage/indexedDbAdapter');

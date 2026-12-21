@@ -419,3 +419,27 @@ export class SceneChangeDetector {
     };
   }
 }
+
+export interface AutoTriggerGateInput {
+  evalAction: SceneEvaluationResult['action'];
+  currentOcrFingerprint?: string | null;
+  lastAttemptedOcrFingerprint?: string | null;
+}
+
+/**
+ * Ensures auto-scanning requests AI at most once per settled question:
+ * never fires on 'wait-motion', 'hold', or 'skip-blank', and skips duplicate OCR fingerprints
+ * until the user moves to the next question.
+ */
+export function shouldAutoTriggerScan(input: AutoTriggerGateInput): boolean {
+  if (input.evalAction !== 'auto-pick') {
+    return false;
+  }
+  const currentFp = input.currentOcrFingerprint?.trim() || '';
+  const lastFp = input.lastAttemptedOcrFingerprint?.trim() || '';
+  if (currentFp && lastFp && currentFp === lastFp) {
+    return false;
+  }
+  return true;
+}
+

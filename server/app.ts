@@ -1,14 +1,33 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import { createRateLimiter } from './rateLimit.ts';
 import {
   executeAnalyzePracticeRequest,
+  executeNaraRouterGatewayTest,
+  executeResetNaraRouterQuota,
+  executeRotateNaraRouterKey,
+  executeVerifyNaraRouterKeys,
   getHealthPayload,
+  getNaraRouterStatusPayload,
 } from './practiceHandler.ts';
+
+function isSameOriginMutation(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) {
+    // Allow direct server/same-origin requests that omit Origin (e.g., curl or same-origin tools)
+    return true;
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+  if (!host) return false;
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === host;
+  } catch {
+    return false;
+  }
+}
 
 export function createApiRouter() {
   const router = express.Router();
-  const practiceLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
 
   router.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -31,7 +50,50 @@ export function createApiRouter() {
     });
   });
 
-  router.post('/practice/analyze', practiceLimiter, async (req: Request, res: Response) => {
+  router.get('/nararouter/status', (_req: Request, res: Response) => {
+    res.json(getNaraRouterStatusPayload());
+  });
+
+  router.post('/nararouter/test', async (req: Request, res: Response) => {
+    if (!isSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.', code: 'FORBIDDEN' });
+      return;
+    }
+    const outcome = await executeNaraRouterGatewayTest();
+    res.status(outcome.status).json(outcome.body);
+  });
+
+  router.post('/nararouter/reset-quota', (req: Request, res: Response) => {
+    if (!isSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.', code: 'FORBIDDEN' });
+      return;
+    }
+    const outcome = executeResetNaraRouterQuota(req.body);
+    res.status(outcome.status).json(outcome.body);
+  });
+
+  router.post('/nararouter/verify-keys', async (req: Request, res: Response) => {
+    if (!isSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.', code: 'FORBIDDEN' });
+      return;
+    }
+    const outcome = await executeVerifyNaraRouterKeys();
+    res.status(outcome.status).json(outcome.body);
+  });
+
+  router.post('/nararouter/rotate', (req: Request, res: Response) => {
+    if (!isSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.', code: 'FORBIDDEN' });
+      return;
+    }
+    const outcome = executeRotateNaraRouterKey(req.body);
+    res.status(outcome.status).json(outcome.body);
+  });
+
+  // Note: /practice/analyze uses the centralized global 30-RPM rolling 60-second
+  // queue/limiter inside naraRouterService so ALL browser tabs and users share the
+  // strict 30 RPM upstream limit, and cache hits / coalesced duplicates cost 0 RPM slots.
+  router.post('/practice/analyze', async (req: Request, res: Response) => {
     const abortController = new AbortController();
     const onResClose = () => {
       if (!res.writableFinished) {

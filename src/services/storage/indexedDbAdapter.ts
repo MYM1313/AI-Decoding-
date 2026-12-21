@@ -13,7 +13,7 @@ const STORE_HISTORY = 'history';
 const STORE_CACHE = 'cache';
 const STORE_META = 'meta';
 
-export const DEFAULT_SETTINGS_VERSION = 2;
+export const DEFAULT_SETTINGS_VERSION = 4;
 
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   samplingIntervalMs: 320,
@@ -22,11 +22,11 @@ export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
   cooldownMs: 3000,
   imageMaxDimension: 1280,
   retainImagesOnRequest: false,
-  changeSensitivity: 0.03,
+  changeSensitivity: 0.06,
   analysisMode: 'smart-hybrid',
-  maxOutputTokens: 500,
+  maxOutputTokens: 260,
   scanRegion: DEFAULT_SCAN_REGION,
-  optionDisplayLayout: 'vertical-pairs',
+  optionDisplayLayout: 'horizontal-pairs',
   companionPairingCode: undefined,
   settingsVersion: DEFAULT_SETTINGS_VERSION,
 };
@@ -115,6 +115,30 @@ function sanitizeRecord(raw: unknown): PracticeResultRecord | null {
       ? r.sourceMode
       : undefined;
 
+  const provider =
+    r.provider === 'nararouter' || r.provider === 'local-fast-path'
+      ? r.provider
+      : undefined;
+
+  const rawUsage =
+    r.usage && typeof r.usage === 'object'
+      ? (r.usage as Record<string, unknown>)
+      : null;
+  const usage =
+    rawUsage &&
+    typeof rawUsage.promptTokens === 'number' &&
+    Number.isFinite(rawUsage.promptTokens) &&
+    typeof rawUsage.completionTokens === 'number' &&
+    Number.isFinite(rawUsage.completionTokens) &&
+    typeof rawUsage.totalTokens === 'number' &&
+    Number.isFinite(rawUsage.totalTokens)
+      ? {
+          promptTokens: rawUsage.promptTokens,
+          completionTokens: rawUsage.completionTokens,
+          totalTokens: rawUsage.totalTokens,
+        }
+      : undefined;
+
   return {
     id: r.id,
     fingerprint: typeof r.fingerprint === 'string' ? r.fingerprint : '',
@@ -139,6 +163,13 @@ function sanitizeRecord(raw: unknown): PracticeResultRecord | null {
     isIncomplete: typeof r.isIncomplete === 'boolean' ? r.isIncomplete : undefined,
     ...(rawItems && rawItems.length >= 2 ? { items: rawItems } : {}),
     ...(verification ? { verification } : {}),
+    ...(provider ? { provider } : {}),
+    ...(typeof r.apiKeyId === 'string' && r.apiKeyId.trim() ? { apiKeyId: r.apiKeyId.trim() } : {}),
+    ...(typeof r.apiKeyLabel === 'string' && r.apiKeyLabel.trim()
+      ? { apiKeyLabel: r.apiKeyLabel.trim() }
+      : {}),
+    ...(typeof r.modelUsed === 'string' && r.modelUsed.trim() ? { modelUsed: r.modelUsed.trim() } : {}),
+    ...(usage ? { usage } : {}),
     processingDurationMs:
       typeof r.processingDurationMs === 'number' && Number.isFinite(r.processingDurationMs)
         ? r.processingDurationMs
@@ -335,8 +366,10 @@ export class IndexedDbStudyStorage implements StudyStorageAdapter {
       'readonly',
       (store) => store.get('settings')
     );
-    const isPreV2 =
-      !row?.value?.settingsVersion || row.value.settingsVersion < DEFAULT_SETTINGS_VERSION;
+    const savedVersion = row?.value?.settingsVersion ?? 0;
+    const isPreV2 = savedVersion < 2;
+    const isPreV3 = savedVersion < 3;
+    const isPreV4 = savedVersion < 4;
     const merged = { ...DEFAULT_SCANNER_SETTINGS, ...(row?.value ?? {}) };
     const rawConf =
       typeof merged.minOcrConfidence === 'number' && Number.isFinite(merged.minOcrConfidence)
@@ -356,12 +389,22 @@ export class IndexedDbStudyStorage implements StudyStorageAdapter {
       merged.imageMaxDimension === 1920 || (isPreV2 && merged.imageMaxDimension === 1024)
         ? 1280
         : merged.imageMaxDimension;
+    const optionDisplayLayout =
+      isPreV3 && merged.optionDisplayLayout === 'vertical-pairs'
+        ? 'horizontal-pairs'
+        : (merged.optionDisplayLayout ?? 'horizontal-pairs');
+    const changeSensitivity =
+      isPreV4 && typeof merged.changeSensitivity === 'number' && merged.changeSensitivity <= 0.035
+        ? 0.06
+        : merged.changeSensitivity;
     return {
       ...merged,
       samplingIntervalMs,
       cooldownMs,
       imageMaxDimension,
       minOcrConfidence: rawConf,
+      changeSensitivity,
+      optionDisplayLayout,
       scanRegion: clampScanRegion(merged.scanRegion ?? DEFAULT_SCAN_REGION),
       settingsVersion: DEFAULT_SETTINGS_VERSION,
     };

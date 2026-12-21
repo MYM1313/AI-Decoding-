@@ -81,7 +81,7 @@ export function shouldRequestNewCameraStream(params: {
   }
   const sameDevice =
     params.targetDeviceId === null
-      ? params.currentDeviceId === null && params.currentFacing === params.targetFacing
+      ? params.currentFacing === params.targetFacing
       : params.targetDeviceId === params.currentDeviceId;
   if (
     sameDevice &&

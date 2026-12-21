@@ -5,7 +5,7 @@ import {
   DEV_ADAPTIVE_SOLVER_CASES,
   makeMockCompletion,
 } from './advancedBenchmarkDataset';
-import { parseNvidiaAnalyzeResponse } from '../../server/nvidiaService';
+import { parseNaraRouterAnalyzeResponse } from '../../server/naraRouterService';
 import {
   auditExplanationStepEqualities,
   tryVerifyAdvancedMathOrLogic,
@@ -44,7 +44,7 @@ test('advanced accuracy dev benchmark passes all 9 metrics cleanly and holdout m
 
 test('adaptive verification scales check count by question complexity across dev cases', () => {
   for (const sc of DEV_ADAPTIVE_SOLVER_CASES) {
-    const res = parseNvidiaAnalyzeResponse(sc.simulatedCompletion, sc.payload, sc.hasImage);
+    const res = parseNaraRouterAnalyzeResponse(sc.simulatedCompletion, sc.payload, sc.hasImage);
     assert.ok(res.verification, `Missing verification summary for ${sc.id}`);
     assert.ok(
       res.verification.checksPerformed.length >= sc.expectedMinVerificationChecks,
@@ -165,7 +165,7 @@ test('verifier abstains honestly when MCQ options contain no valid calculated ma
   assert.equal(noMatchingOption.verification.abstained, true);
   assert.ok(noMatchingOption.confidence <= 0.35);
 
-  const ambigRes = parseNvidiaAnalyzeResponse(
+  const ambigRes = parseNaraRouterAnalyzeResponse(
     makeMockCompletion({
       hasQuestion: true,
       question: 'Evaluate 6 ÷ 2(1 + 2)',

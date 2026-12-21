@@ -1,5 +1,7 @@
 export const MIN_CAMERA_ZOOM = 0.5;
 export const MAX_CAMERA_ZOOM = 3.0;
+export const DEFAULT_CAMERA_ZOOM = 0.95;
+export const CAMERA_ZOOM_STORAGE_KEY = 'practice_scanner_last_camera_zoom_v1';
 
 export const CAMERA_ZOOM_PRESETS = [
   0.5, 0.95, 1.0, 1.1, 1.2, 1.3, 1.5, 2.0, 2.5, 3.0,
@@ -39,9 +41,53 @@ const EXCLUDED_LENS_LABEL_RE = /(?:front|user|selfie|facetime|tele(?:photo)?|mac
 const BACK_LABEL_RE = /(?:back|rear|environment|world|camera2\s*0|dual[\s-]*wide)/i;
 
 export function clampCameraZoom(zoom: number): number {
-  if (!Number.isFinite(zoom)) return 1.0;
+  if (!Number.isFinite(zoom)) return DEFAULT_CAMERA_ZOOM;
   const clamped = Math.max(MIN_CAMERA_ZOOM, Math.min(MAX_CAMERA_ZOOM, zoom));
   return Number(clamped.toFixed(2));
+}
+
+function resolveZoomStorage(
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null
+): Pick<Storage, 'getItem' | 'setItem'> | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function loadSavedCameraZoom(
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null
+): number {
+  const store = resolveZoomStorage(storage);
+  if (!store) return DEFAULT_CAMERA_ZOOM;
+  try {
+    const raw = store.getItem(CAMERA_ZOOM_STORAGE_KEY);
+    if (raw === null || raw.trim() === '') return DEFAULT_CAMERA_ZOOM;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_CAMERA_ZOOM;
+    return clampCameraZoom(parsed);
+  } catch {
+    return DEFAULT_CAMERA_ZOOM;
+  }
+}
+
+export function saveCameraZoom(
+  zoom: number,
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null
+): number {
+  const safe = clampCameraZoom(zoom);
+  const store = resolveZoomStorage(storage);
+  if (store) {
+    try {
+      store.setItem(CAMERA_ZOOM_STORAGE_KEY, String(safe));
+    } catch {
+      // Ignore storage quota or private-browsing errors cleanly
+    }
+  }
+  return safe;
 }
 
 export function formatZoomLabel(zoom: number): string {
@@ -196,24 +242,34 @@ export function resolveCameraZoomPlan(params: {
   const canUseHardwareZoom = capabilities.hasHardwareZoom && !hardwareZoomFailed;
 
   if (desiredZoom < 1.0) {
-    if (canUseHardwareZoom && capabilities.minZoom <= 0.75) {
+    const wantsUltraWide = desiredZoom < 0.85;
+    if (canUseHardwareZoom && capabilities.minZoom <= Math.max(0.75, desiredZoom)) {
       const targetHw = computeTargetHardwareZoom(
         desiredZoom,
         capabilities.minZoom,
         capabilities.maxZoom,
         capabilities.zoomStep
       );
+      const switchBackToPrimary =
+        !wantsUltraWide &&
+        allowMultiLensSwitch &&
+        facingMode === 'environment' &&
+        capabilities.mode === 'multi-lens-device' &&
+        onUltraWideLens
+          ? 'primary'
+          : null;
       return {
         desiredZoom,
         targetHardwareZoom: targetHw,
         digitalZoomScale: 1,
         effectiveZoom: targetHw,
-        requiresLensSwitchTo: null,
+        requiresLensSwitchTo: switchBackToPrimary,
         strategy: 'native-hardware',
       };
     }
 
     if (
+      wantsUltraWide &&
       facingMode === 'environment' &&
       capabilities.mode === 'multi-lens-device' &&
       capabilities.ultraWideDeviceId
@@ -238,6 +294,15 @@ export function resolveCameraZoomPlan(params: {
       };
     }
 
+    const switchBackToPrimary =
+      !wantsUltraWide &&
+      allowMultiLensSwitch &&
+      facingMode === 'environment' &&
+      capabilities.mode === 'multi-lens-device' &&
+      onUltraWideLens
+        ? 'primary'
+        : null;
+
     const widestHw = canUseHardwareZoom
       ? computeTargetHardwareZoom(
           desiredZoom,
@@ -252,7 +317,7 @@ export function resolveCameraZoomPlan(params: {
       targetHardwareZoom: widestHw,
       digitalZoomScale: 1,
       effectiveZoom: widestHw ?? 1,
-      requiresLensSwitchTo: null,
+      requiresLensSwitchTo: switchBackToPrimary,
       strategy: 'widest-available',
     };
   }

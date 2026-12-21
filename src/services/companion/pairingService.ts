@@ -13,13 +13,10 @@ import {
 class SupabasePairingService implements PairingService {
   async pairDevice(
     pairingCode: string,
-    deviceName?: string,
-    clientDeviceKey?: string
+    deviceName?: string
   ): Promise<PairedDeviceSession> {
     const credential = companionStorage.generateDeviceCredential();
-    const resolvedClientKey =
-      clientDeviceKey?.trim() || companionStorage.getOrCreateClientDeviceKey();
-    return pairCompanionViaRpc(pairingCode, deviceName, credential, resolvedClientKey);
+    return pairCompanionViaRpc(pairingCode, deviceName, credential);
   }
 
   async revokeSession(sessionId: string, deviceId: string): Promise<void> {

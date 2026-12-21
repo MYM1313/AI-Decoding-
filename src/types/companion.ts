@@ -35,7 +35,6 @@ export interface SupabaseConnectionTestResult {
 export interface PairedDeviceSession {
   sessionId: string;
   deviceId: string;
-  clientDeviceKey?: string;
   deviceName: string;
   pairingCode: string;
   deviceCredential: string;
@@ -60,7 +59,6 @@ export interface PairedDeviceRecord {
   id: string;
   sessionId: string;
   deviceUserId: string;
-  clientDeviceKey?: string | null;
   deviceName: string;
   pairedAt: string;
   lastSeenAt: string;
@@ -119,8 +117,7 @@ export interface SessionValidationOutcome {
 export interface PairingService {
   pairDevice(
     pairingCode: string,
-    deviceName?: string,
-    clientDeviceKey?: string
+    deviceName?: string
   ): Promise<PairedDeviceSession>;
   revokeSession(sessionId: string, deviceId: string): Promise<void>;
   validateSession(session: PairedDeviceSession | null): Promise<SessionValidationOutcome>;

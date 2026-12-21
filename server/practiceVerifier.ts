@@ -1,4 +1,4 @@
-import type { InputUncertaintyKind, VerificationSummary } from '../src/types/study';
+import type { InputUncertaintyKind, VerificationSummary } from '../src/types/study.ts';
 
 export interface ParsedOptionEntry {
   qGroup: number;
@@ -61,6 +61,38 @@ export function parseOptionLabelAndBody(
       body: rest.slice(numMatch[0].length).trim(),
       raw: trimmed,
     };
+  }
+
+  const romanMatch =
+    /^(?:option\s+[([]?(i{1,3}|iv|v|vi)(?:[).:\]]\s*|\s+(?=\S)|$)|[([]?(i{1,3}|iv|v|vi)[).:\]]\s*|\((i{1,3}|iv|v|vi)\)\s*|\[(i{1,3}|iv|v|vi)\]\s*)/i.exec(
+      rest
+    );
+  if (romanMatch) {
+    const rawRoman = (
+      romanMatch[1] ??
+      romanMatch[2] ??
+      romanMatch[3] ??
+      romanMatch[4] ??
+      ''
+    ).toLowerCase();
+    const ROMAN_MAP: Record<string, string> = {
+      i: '1',
+      ii: '2',
+      iii: '3',
+      iv: '4',
+      v: '5',
+      vi: '6',
+    };
+    const num = ROMAN_MAP[rawRoman];
+    if (num) {
+      return {
+        qGroup,
+        code: num,
+        kind: 'number',
+        body: rest.slice(romanMatch[0].length).trim(),
+        raw: trimmed,
+      };
+    }
   }
 
   return { qGroup, code: null, kind: null, body: rest, raw: trimmed };
@@ -249,26 +281,11 @@ export function reconcileSourceOptions(
     return { options: cleanSource, sourceMismatchNote: null };
   }
 
-  // On image-backed scans, Vision AI sees pixels directly and can recover options
-  // that local OCR missed or mislabeled (e.g., 2-column gaps or badge labels).
+  // On image-backed scans, Vision AI sees pixels directly and preserves the true visual placement
+  // of options (avoiding scrambled multi-column local OCR reading order).
   if (opts.hasImage && cleanAi.length >= 2) {
-    const srcIssues = hasOptionGapOrDuplicate(cleanSource);
     const aiIssues = hasOptionGapOrDuplicate(cleanAi);
-    const aiComplete = !aiIssues.hasGap && !aiIssues.hasDuplicate;
-    const aiHasAllLabels = cleanAi.every((o) => parseOptionLabelAndBody(o).code !== null);
-
-    if (aiComplete && aiHasAllLabels && cleanAi.length > cleanSource.length) {
-      const aiBodies = cleanAi.map((o) => normalizeNormText(parseOptionLabelAndBody(o).body));
-      const allSourcePreserved = cleanSource.every((src) => {
-        const sBody = normalizeNormText(parseOptionLabelAndBody(src).body);
-        return sBody && aiBodies.some((ab) => ab === sBody || ab.includes(sBody) || sBody.includes(ab));
-      });
-      if (allSourcePreserved || srcIssues.hasGap || srcIssues.hasDuplicate) {
-        return { options: cleanAi, sourceMismatchNote: null };
-      }
-    }
-
-    if ((srcIssues.hasGap || srcIssues.hasDuplicate) && aiComplete && cleanAi.length >= cleanSource.length) {
+    if (!aiIssues.hasDuplicate && !aiIssues.hasGap) {
       return { options: cleanAi, sourceMismatchNote: null };
     }
   }
@@ -2317,13 +2334,58 @@ export function verifyPracticeAnalysis(input: VerificationInput): VerificationRe
         if (subMatches.length === 1 && subMatches[0].code) {
           correctOption = subMatches[0].code;
         } else {
-          correctOption = 'N/A';
-          isIncomplete = true;
-          abstained = true;
-          confidence = Math.min(confidence, 0.35);
-          warnings.push(
-            `Verification failed: proposed answer "${answer}" does not match any of the available options. Review the question and answer choices.`
+          const ansWords = new Set(
+            updatedAnsNorm.split(/[^a-z0-9]+/).filter((w) => w.length >= 2)
           );
+          const rankedFuzzy = parsedOpts
+            .map((o) => {
+              const optWords = o.bodyNorm.split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
+              if (optWords.length === 0 || ansWords.size === 0) {
+                return { opt: o, score: 0 };
+              }
+              const shared = optWords.filter((w) => ansWords.has(w)).length;
+              return {
+                opt: o,
+                score: shared / Math.max(optWords.length, ansWords.size),
+              };
+            })
+            .sort((a, b) => b.score - a.score);
+
+          const hasValidProposedOption =
+            correctOption !== 'N/A' &&
+            parsedOpts.some((o) => o.code === correctOption) &&
+            (isIncomplete ||
+              confidence <= 0.55 ||
+              (rankedFuzzy.length >= 1 && rankedFuzzy[0].score > 0));
+          if (
+            rankedFuzzy.length >= 1 &&
+            rankedFuzzy[0].score >= 0.65 &&
+            (rankedFuzzy.length === 1 || rankedFuzzy[0].score - rankedFuzzy[1].score >= 0.25) &&
+            rankedFuzzy[0].opt.code
+          ) {
+            correctOption = rankedFuzzy[0].opt.code;
+          } else if (hasValidProposedOption) {
+            isIncomplete = true;
+            confidence = Math.min(confidence, 0.35);
+            warnings.push(
+              `Low-confidence match: proposed answer "${answer}" differs slightly from option ${correctOption}; verify the original choices.`
+            );
+          } else if (rankedFuzzy.length >= 1 && rankedFuzzy[0].score >= 0.25 && rankedFuzzy[0].opt.code) {
+            correctOption = rankedFuzzy[0].opt.code;
+            isIncomplete = true;
+            confidence = Math.min(confidence, 0.35);
+            warnings.push(
+              `Low-confidence match: highlighted closest option ${rankedFuzzy[0].opt.code}; verify the original choices.`
+            );
+          } else {
+            correctOption = 'N/A';
+            isIncomplete = true;
+            abstained = true;
+            confidence = Math.min(confidence, 0.35);
+            warnings.push(
+              `Verification failed: proposed answer "${answer}" does not match any of the available options. Review the question and answer choices.`
+            );
+          }
         }
       }
     }
@@ -2466,27 +2528,7 @@ export function trySolveDeterministicFastPath(
     answer = matchingOpts[0].rawBody;
   }
 
-  const methodDesc =
-    adv.kind === 'linear-equation'
-      ? `Solving the linear equation yields ${answer}. Verified by direct root back-substitution into the original equation.`
-      : adv.kind === 'percentage'
-        ? `Verified percentage calculation yields ${answer} (confirmed across independent factor checks).`
-        : adv.kind === 'quadratic-equation'
-          ? `Solving the quadratic equation yields ${adv.formattedValue}. Verified by back-substitution and Vieta's identity check.`
-          : adv.kind === 'linear-system-2x2'
-            ? `Solving the 2x2 system yields ${adv.formattedValue}. Verified by back-substitution into both equations.`
-            : adv.kind === 'rational-radical-equation'
-              ? `Checking domain restrictions and solving yields ${adv.formattedValue}. Verified by original-equation substitution.`
-              : adv.kind === 'unit-conversion'
-                ? `Unit conversion yields ${adv.formattedValue}. Verified by inverse round-trip conversion.`
-                : adv.kind === 'no-solution'
-                  ? `Domain and algebraic checks confirm ${adv.formattedValue}.`
-                  : `Verified calculation yields ${answer} (confirmed by independent re-evaluation).`;
-
-  const explanation =
-    sortedOptions.length >= 2
-      ? `${methodDesc} Option ${correctOption} is correct.`
-      : methodDesc;
+  const explanation = '';
 
   const verified = verifyPracticeAnalysis({
     question,

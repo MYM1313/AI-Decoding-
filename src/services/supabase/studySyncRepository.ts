@@ -118,7 +118,6 @@ function mapPairedDeviceRow(row: PairedDeviceRow): PairedDeviceRecord {
     id: row.id,
     sessionId: row.session_id,
     deviceUserId: row.device_user_id,
-    ...(row.client_device_key ? { clientDeviceKey: row.client_device_key } : {}),
     deviceName: row.device_name,
     pairedAt: row.paired_at,
     lastSeenAt: row.last_seen_at,
@@ -616,8 +615,7 @@ function isMissingRpcParamSignature(
 export async function pairCompanionViaRpc(
   pairingCode: string,
   deviceName = 'Companion Screen',
-  deviceCredential?: string,
-  clientDeviceKey?: string
+  deviceCredential?: string
 ): Promise<PairedDeviceSession> {
   const cleanCode = normalizePairingCode(pairingCode);
   if (!/^[A-Z0-9-]{4,16}$/.test(cleanCode)) {
@@ -631,10 +629,6 @@ export async function pairCompanionViaRpc(
     deviceCredential && deviceCredential.trim().length >= 32
       ? deviceCredential.trim()
       : generateCryptographicDeviceCredential();
-  const resolvedClientKey =
-    clientDeviceKey && clientDeviceKey.trim().length >= 8
-      ? clientDeviceKey.trim()
-      : companionStorage.getOrCreateClientDeviceKey();
 
   await requireAuthUserId();
   const supabase = getSupabaseClient();
@@ -643,23 +637,7 @@ export async function pairCompanionViaRpc(
     p_pairing_code: cleanCode,
     p_device_name: deviceName,
     p_device_credential: credential,
-    p_client_device_key: resolvedClientKey,
   });
-
-  if (isMissingRpcParamSignature(rpcRes.error, 'pair_companion_device', 'p_client_device_key')) {
-    rpcRes = await supabase.rpc('pair_companion_device', {
-      p_pairing_code: cleanCode,
-      p_device_name: deviceName,
-      p_device_credential: credential,
-    });
-  }
-
-  if (isMissingRpcParamSignature(rpcRes.error, 'pair_companion_device', 'p_device_credential')) {
-    rpcRes = await supabase.rpc('pair_companion_device', {
-      p_pairing_code: cleanCode,
-      p_device_name: deviceName,
-    });
-  }
 
   if (rpcRes.error) {
     throw translatePostgrestError(rpcRes.error, 'Failed to pair companion device.');
@@ -680,8 +658,6 @@ export async function pairCompanionViaRpc(
 
   return {
     deviceId: parsed.deviceId,
-    clientDeviceKey:
-      typeof parsed.clientDeviceKey === 'string' ? parsed.clientDeviceKey : resolvedClientKey,
     sessionId: parsed.sessionId,
     deviceName: typeof parsed.deviceName === 'string' ? parsed.deviceName : deviceName,
     pairingCode: parsed.pairingCode,

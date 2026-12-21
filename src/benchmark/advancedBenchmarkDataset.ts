@@ -1,5 +1,5 @@
 import type { OcrSpatialLine } from '../types/study';
-import type { ChatCompletionResponseShape } from '../../server/nvidiaService';
+import type { ChatCompletionResponseShape } from '../../server/naraRouterService';
 
 export type ComplexityTier = 'simple' | 'moderate' | 'complex';
 

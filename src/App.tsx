@@ -1,9 +1,10 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Camera, History, Home, Loader2, Monitor, ScanLine, Settings as SettingsIcon } from 'lucide-react';
+import { AlertTriangle, Camera, History, Home, Loader2, Monitor, ScanLine, Settings as SettingsIcon, Volume2 } from 'lucide-react';
 import {
   buildCompanionStudyPayload,
   buildCompanionVisibilityAlert,
   formatIncompleteBannerSummary,
+  resolveAlignedCorrectOption,
 } from './utils/companionAlerts';
 import type { OptionDisplayLayout } from './utils/optionLayout';
 import type {
@@ -27,6 +28,7 @@ import {
   PracticeApiError,
 } from './services/api/practiceClient';
 import { computeContentFingerprint } from './utils/mcqParser';
+import { validatePracticeTextSubmission } from './utils/questionValidation';
 import {
   buildParsedQuestionFromResult,
   clearQuestionSessionState,
@@ -47,11 +49,16 @@ import {
 import { ContinuousScanner } from './components/ContinuousScanner';
 import { CompactResultPanel } from './components/CompactResultPanel';
 import { McqOptionsGrid } from './components/McqOptionsGrid';
+import { VoiceAnswerPanel } from './components/VoiceAnswerPanel';
 import { HomeView } from './components/HomeView';
 import { DevDiagnosticsPanel } from './components/DevDiagnosticsPanel';
 import { SolvingTimer } from './components/SolvingTimer';
 import { ToastStack, type ToastMessage } from './components/Toast';
 import { CompanionPage } from './components/companion/CompanionPage';
+import {
+  speakPracticeAnswer,
+  voiceAnswerService,
+} from './services/audio/voiceAnswerService';
 import {
   clearCompanionSyncQueue,
   enqueueStudyContentToAuthorizedSession,
@@ -167,6 +174,19 @@ export default function App() {
     initialQuestionSession.activeEntry ? 'saved' : null
   );
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [voiceUnlocked, setVoiceUnlocked] = useState<boolean>(
+    () => voiceAnswerService.getState().audioUnlocked
+  );
+  const [voiceSupported, setVoiceSupported] = useState<boolean>(
+    () => voiceAnswerService.getState().supported
+  );
+
+  useEffect(() => {
+    return voiceAnswerService.subscribe((next) => {
+      setVoiceUnlocked(next.audioUnlocked);
+      setVoiceSupported(next.supported);
+    });
+  }, []);
   const [diagnostics, setDiagnostics] = useState<PipelineDiagnostics>(INITIAL_DIAGNOSTICS);
   const [lastSubmittedPayload, setLastSubmittedPayload] = useState<{
     question: string;
@@ -211,6 +231,7 @@ export default function App() {
   const historySeqRef = useRef(0);
   const manualAnalysisEpochRef = useRef(0);
   const manualAnalysisInFlightRef = useRef(false);
+  const inFlightManualFingerprintRef = useRef('');
   const manualAbortRef = useRef<AbortController | null>(null);
   const lastSyncedFingerprintRef = useRef<string>(
     initialQuestionSession.activeEntry?.fingerprint ?? ''
@@ -300,10 +321,18 @@ export default function App() {
   }, [refreshHealthDiagnostics, view]);
 
   useEffect(() => {
+    if (initialQuestionSession.activeEntry?.result) {
+      voiceAnswerService.syncPreviewOnly(initialQuestionSession.activeEntry.result);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     if (view !== 'scanner') {
       manualAbortRef.current?.abort();
       manualAbortRef.current = null;
       manualAnalysisInFlightRef.current = false;
+      voiceAnswerService.stop();
     }
   }, [view]);
 
@@ -311,6 +340,7 @@ export default function App() {
     return () => {
       manualAbortRef.current?.abort();
       manualAbortRef.current = null;
+      voiceAnswerService.stop();
     };
   }, []);
 
@@ -341,6 +371,7 @@ export default function App() {
   }, [view]);
 
   const handleStartScanning = () => {
+    voiceAnswerService.unlock();
     setAnalysisError(null);
     changeView('scanner');
   };
@@ -715,7 +746,12 @@ export default function App() {
   );
 
   const handleResultReady = useCallback(
-    (record: PracticeResultRecord, source: 'live-ai' | 'cached', saveStatus: 'saved' | 'error') => {
+    (
+      record: PracticeResultRecord,
+      source: 'live-ai' | 'cached',
+      saveStatus: 'saved' | 'error',
+      isNewFromScanner?: boolean
+    ) => {
       // Do not allow an auto-scan finishing concurrently to overwrite an active manual submission
       if (manualAnalysisInFlightRef.current) {
         return;
@@ -723,16 +759,23 @@ export default function App() {
       const outcome = completeQuestionSession(loadQuestionSessionState(), record);
       saveQuestionSessionState(outcome.state);
       const preserved = outcome.preservedResult;
+      const isNewQuestion = Boolean(outcome.isNewQuestion || isNewFromScanner);
 
       setActiveResult(preserved);
-      setResultSource(outcome.isNewQuestion ? source : 'cached');
+      setResultSource(isNewQuestion ? source : 'cached');
       setHistorySaveStatus(saveStatus);
       setAnalysisError(null);
-      if (outcome.isNewQuestion || preserved.fingerprint !== lastSyncedFingerprintRef.current) {
+      if (isNewQuestion) {
+        speakPracticeAnswer(preserved, {
+          trigger: 'auto',
+          submissionKey: `${preserved.id}::${preserved.fingerprint}`,
+        });
+      }
+      if (isNewQuestion || preserved.fingerprint !== lastSyncedFingerprintRef.current) {
         maybeSyncForegroundSession(preserved);
       }
 
-      if (outcome.isNewQuestion && source === 'live-ai' && saveStatus === 'saved') {
+      if (isNewQuestion && source === 'live-ai' && saveStatus === 'saved') {
         const readSeq = ++historySeqRef.current;
         void studyIndexedDb
           .getHistory()
@@ -749,7 +792,24 @@ export default function App() {
 
   const submitQuestionForAnalysis = useCallback(
     async (payload: { question: string; options: string[]; recognizedText: string }) => {
+      const validation = validatePracticeTextSubmission(payload);
+      if (!validation.valid) {
+        setPipelineStatus('no-question-in-view');
+        setStatusDetail(validation.reason);
+        setAnalysisError(validation.reason);
+        return;
+      }
+
+      voiceAnswerService.unlock();
       const fingerprint = computeContentFingerprint(payload.question, payload.options);
+
+      // Prevent rapid repeated clicks on the same submission from aborting the active call or queuing duplicates
+      if (
+        manualAnalysisInFlightRef.current &&
+        inFlightManualFingerprintRef.current === fingerprint
+      ) {
+        return;
+      }
 
       // 1. Check persisted completed session first (ignores minor OCR/formatting edits, preserves timer & result)
       const currentSession = loadQuestionSessionState();
@@ -777,6 +837,10 @@ export default function App() {
             : 'Loaded completed question (0 AI tokens)'
         );
         if (!wasAlreadyActive) {
+          speakPracticeAnswer(preserved, {
+            trigger: 'auto',
+            submissionKey: `${preserved.id}::${preserved.fingerprint}`,
+          });
           maybeSyncForegroundSession(preserved);
         }
         return;
@@ -787,6 +851,7 @@ export default function App() {
       const manualController = new AbortController();
       manualAbortRef.current = manualController;
       manualAnalysisInFlightRef.current = true;
+      inFlightManualFingerprintRef.current = fingerprint;
       setScannerCancelEpoch((n) => n + 1);
       setLastSubmittedPayload(payload);
       setAnalysisError(null);
@@ -797,6 +862,7 @@ export default function App() {
         if (epoch !== manualAnalysisEpochRef.current) return;
         if (cached) {
           manualAnalysisInFlightRef.current = false;
+          inFlightManualFingerprintRef.current = '';
           setUsageStats((prev) => ({
             ...prev,
             totalCachedHits: prev.totalCachedHits + 1,
@@ -811,6 +877,10 @@ export default function App() {
           setHistorySaveStatus('saved');
           setPipelineStatus('locked-waiting-next');
           setStatusDetail('Loaded cached answer (0 tokens)');
+          speakPracticeAnswer(preserved, {
+            trigger: 'auto',
+            submissionKey: `${preserved.id}::${preserved.fingerprint}`,
+          });
           maybeSyncForegroundSession(preserved);
           return;
         }
@@ -848,6 +918,8 @@ export default function App() {
           ambiguity: undefined,
           isIncomplete: false,
           verification: instantSolved.verification,
+          provider: 'local-fast-path',
+          apiKeyLabel: 'local',
           processingDurationMs: instantDurationMs,
           timestamp: new Date().toISOString(),
         };
@@ -872,6 +944,7 @@ export default function App() {
 
         if (epoch !== manualAnalysisEpochRef.current) return;
         manualAnalysisInFlightRef.current = false;
+        inFlightManualFingerprintRef.current = '';
         setDiagnostics((prev) => ({
           ...prev,
           lastApiDurationMs: instantDurationMs,
@@ -883,6 +956,10 @@ export default function App() {
         setHistorySaveStatus(saveStatus);
         setPipelineStatus('locked-waiting-next');
         setStatusDetail('Verified instantly (0 AI tokens)');
+        speakPracticeAnswer(record, {
+          trigger: 'auto',
+          submissionKey: `${record.id}::${record.fingerprint}`,
+        });
         maybeSyncForegroundSession(record);
         return;
       }
@@ -897,44 +974,23 @@ export default function App() {
           classifyQuestionComplexity(payload.question, payload.options) === 'simple';
         const inputChars =
           payload.question.length + (payload.options?.join(' ').length ?? 0);
-        const minNeededForInput = Math.ceil(inputChars / 2.2) + 260;
+        const minNeededForInput = Math.ceil(inputChars / 2.2) + 140;
         const requestedManualTokens = isMultiManual
-          ? Math.max(settings.maxOutputTokens, minNeededForInput, 900)
+          ? Math.max(settings.maxOutputTokens, minNeededForInput, 560)
           : isSimpleManual && inputChars <= 160
-            ? Math.min(settings.maxOutputTokens, 320)
-            : Math.max(settings.maxOutputTokens, minNeededForInput, 520);
+            ? Math.min(settings.maxOutputTokens, 180)
+            : Math.max(settings.maxOutputTokens, minNeededForInput, 280);
 
-        let res;
-        try {
-          res = await analyzePracticeQuestionRequest(
-            {
-              ...payload,
-              maxOutputTokens: requestedManualTokens,
-            },
-            { signal: manualController.signal }
-          );
-        } catch (primaryErr: unknown) {
-          if (
-            primaryErr instanceof PracticeApiError &&
-            primaryErr.code !== 'TIMEOUT' &&
-            primaryErr.code !== 'QUOTA_EXCEEDED' &&
-            /truncated|unexpected analysis format|malformed/i.test(primaryErr.message) &&
-            requestedManualTokens < 1200
-          ) {
-            res = await analyzePracticeQuestionRequest(
-              {
-                ...payload,
-                maxOutputTokens: Math.min(1600, Math.max(requestedManualTokens * 2, 1200)),
-              },
-              { signal: manualController.signal }
-            );
-          } else {
-            throw primaryErr;
-          }
-        }
+        const res = await analyzePracticeQuestionRequest(
+          {
+            ...payload,
+            maxOutputTokens: requestedManualTokens,
+          },
+          { signal: manualController.signal }
+        );
         if (epoch !== manualAnalysisEpochRef.current) return;
         setPipelineStatus('preparing-explanation');
-        setStatusDetail('Preparing explanation...');
+        setStatusDetail('Preparing answer...');
 
         const rawRecord: PracticeResultRecord = {
           id:
@@ -954,6 +1010,11 @@ export default function App() {
           isIncomplete: res.data.isIncomplete,
           items: res.data.items,
           verification: res.data.verification,
+          provider: res.data.provider,
+          apiKeyId: res.data.apiKeyId,
+          apiKeyLabel: res.data.apiKeyLabel,
+          modelUsed: res.data.modelUsed,
+          usage: res.data.usage,
           processingDurationMs: res.durationMs,
           timestamp: new Date().toISOString(),
         };
@@ -994,7 +1055,11 @@ export default function App() {
         setResultSource(outcome.isNewQuestion ? 'live-ai' : 'cached');
         setHistorySaveStatus(saveStatus);
         setPipelineStatus('locked-waiting-next');
-        setStatusDetail('Completed — explanation ready');
+        setStatusDetail('Completed — answer ready');
+        speakPracticeAnswer(record, {
+          trigger: 'auto',
+          submissionKey: `${record.id}::${record.fingerprint}`,
+        });
         maybeSyncForegroundSession(record);
       } catch (err: unknown) {
         if (epoch !== manualAnalysisEpochRef.current) return;
@@ -1008,10 +1073,17 @@ export default function App() {
             ...prev,
             lastApiStatus: `${err.code}${err.status ? ` (${err.status})` : ''}`,
           }));
-          if (err.code === 'NETWORK_ERROR') {
-            setPipelineStatus('network-error');
-          } else if (err.code === 'QUOTA_EXCEEDED') {
+          if (err.code === 'QUOTA_EXCEEDED') {
             setPipelineStatus('quota-exceeded');
+            setStatusDetail('AI tokens over · Scanning and site stay active');
+            setAnalysisError(null);
+            voiceAnswerService.announceTokensOver();
+            return;
+          }
+          if (err.code === 'RATE_LIMITED') {
+            setPipelineStatus('throttled');
+          } else if (err.code === 'NETWORK_ERROR') {
+            setPipelineStatus('network-error');
           } else {
             setPipelineStatus('error');
           }
@@ -1021,16 +1093,26 @@ export default function App() {
             buildCompanionVisibilityAlert({
               category: 'network-or-api',
               title:
-                err.code === 'QUOTA_EXCEEDED'
-                  ? 'AI Rate Limit Reached — Auto-Cooling Down'
-                  : err.code === 'TIMEOUT'
-                    ? 'AI Request Timed Out'
-                    : 'Temporary AI / Network Issue',
+                err.code === 'RATE_LIMITED'
+                  ? 'Request Rate Limit Reached (30 RPM)'
+                  : err.code === 'PROVIDER_UNAVAILABLE'
+                    ? 'NaraRouter Provider Temporarily Unavailable (503)'
+                    : err.code === 'MODEL_UNAVAILABLE'
+                      ? 'Configured AI Model Unavailable'
+                      : err.code === 'AUTH_ERROR'
+                        ? 'API Authentication Failed (401)'
+                        : err.code === 'TIMEOUT'
+                          ? 'AI Request Timed Out'
+                          : 'Temporary AI / Network Issue',
               message: err.message,
               guidance:
-                err.code === 'TIMEOUT'
-                  ? 'Tap Retry Analysis or review question text below.'
-                  : 'Scanning stays active and will retry automatically.',
+                err.code === 'RATE_LIMITED'
+                  ? 'Wait briefly before retrying. API keys are not rotated for 30/min rate limits.'
+                  : err.code === 'PROVIDER_UNAVAILABLE'
+                    ? 'Upstream NaraRouter service returned HTTP 503. Wait briefly and retry.'
+                    : err.code === 'TIMEOUT'
+                      ? 'Tap Retry Analysis or review question text below.'
+                      : 'Scanning stays active and will retry automatically.',
             })
           );
         } else {
@@ -1042,6 +1124,7 @@ export default function App() {
       } finally {
         if (epoch === manualAnalysisEpochRef.current) {
           manualAnalysisInFlightRef.current = false;
+          inFlightManualFingerprintRef.current = '';
           if (manualAbortRef.current === manualController) {
             manualAbortRef.current = null;
           }
@@ -1132,16 +1215,16 @@ export default function App() {
       {/* Top Bar: 3-zone contract (Hidden in scanning preview) */}
       {view !== 'scanner' && (
         <header className="sticky top-0 z-30 h-14 border-b border-[#E5E7EB] bg-white/95 backdrop-blur-md pt-safe">
-          <div className="max-w-[1360px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+          <div className="max-w-[1360px] mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-6 md:gap-8">
             <button
               type="button"
               onClick={() => changeView('home')}
-              className="flex items-center gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5DFB] rounded-lg whitespace-nowrap shrink-0"
+              className="flex items-center gap-2 sm:gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5DFB] rounded-lg min-w-0 shrink"
             >
-              <span className="w-8 h-8 rounded-lg bg-[#6D5DFB] text-white flex items-center justify-center">
+              <span className="w-8 h-8 rounded-lg bg-[#6D5DFB] text-white flex items-center justify-center shrink-0">
                 <ScanLine className="w-4 h-4" aria-hidden="true" />
               </span>
-              <span className="font-display text-sm sm:text-base font-semibold tracking-tight text-[#171717]">
+              <span className="font-display text-sm sm:text-base font-semibold tracking-tight text-[#171717] truncate">
                 Practice Scanner
               </span>
             </button>
@@ -1175,7 +1258,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleStartScanning}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#6D5DFB] hover:bg-[#5B4CE6] text-white text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors"
+              className="min-h-[38px] sm:min-h-[40px] px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-[#6D5DFB] hover:bg-[#5B4CE6] text-white text-[11px] sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors"
             >
               START SCANNING
             </button>
@@ -1186,7 +1269,23 @@ export default function App() {
       {/* Main Content */}
       <main className={`flex-1 ${view === 'scanner' ? 'pb-0' : 'pb-20 md:pb-8'}`}>
         {view === 'scanner' && (
-          <div className="w-full space-y-6">
+          <div
+            className="w-full space-y-6"
+            onPointerDownCapture={(e) => voiceAnswerService.unlock(e.nativeEvent)}
+            onTouchEndCapture={(e) => voiceAnswerService.unlock(e.nativeEvent)}
+            onClickCapture={(e) => voiceAnswerService.unlock(e.nativeEvent)}
+          >
+            {voiceSupported && !voiceUnlocked && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="tap-anywhere-voice-prompt"
+                className="w-full bg-[#6D5DFB] text-white px-4 py-2 text-xs font-medium flex items-center justify-center gap-2 cursor-pointer select-none"
+              >
+                <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Tap anywhere on this screen once to enable automatic voice answers</span>
+              </div>
+            )}
             {/* 1. Full-Width & Tall Full-Screen Camera Preview */}
             <ContinuousScanner
               settings={settings}
@@ -1214,24 +1313,40 @@ export default function App() {
               {(pipelineStatus === 'no-question-in-view' ||
                 pipelineStatus === 'offline' ||
                 pipelineStatus === 'network-error' ||
+                pipelineStatus === 'throttled' ||
                 pipelineStatus === 'quota-exceeded') && (
                 <div
                   role="status"
                   aria-live="polite"
-                  className="rounded-2xl border border-amber-300 bg-amber-50 p-4 sm:p-5 flex items-start gap-3 text-amber-950 shadow-sm"
+                  className={`rounded-2xl border p-4 sm:p-5 flex items-start gap-3 shadow-sm ${
+                    pipelineStatus === 'quota-exceeded'
+                      ? 'border-rose-300 bg-rose-50 text-rose-950'
+                      : 'border-amber-300 bg-amber-50 text-amber-950'
+                  }`}
                 >
-                  <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <AlertTriangle
+                    className={`w-5 h-5 shrink-0 mt-0.5 ${
+                      pipelineStatus === 'quota-exceeded' ? 'text-rose-700' : 'text-amber-700'
+                    }`}
+                    aria-hidden="true"
+                  />
                   <div className="min-w-0 space-y-1">
                     <p className="text-xs sm:text-sm font-semibold">
                       {pipelineStatus === 'no-question-in-view'
                         ? 'Question Not Visible — Adjust Camera / Box or Move to Next'
                         : pipelineStatus === 'offline'
                           ? 'Offline — Reconnect to Resume AI Answers'
-                          : pipelineStatus === 'quota-exceeded'
-                            ? 'AI Rate Limit Reached — Auto-Retrying Shortly'
-                            : 'Temporary Network Delay — Auto-Retrying'}
+                          : pipelineStatus === 'throttled'
+                            ? 'Rate Limit Reached (30 Requests / Min) — Waiting Briefly'
+                            : pipelineStatus === 'quota-exceeded'
+                              ? 'AI Token Quota Exhausted Across Configured Keys'
+                              : 'Temporary Network Delay — Auto-Retrying'}
                     </p>
-                    <p className="text-xs sm:text-sm text-amber-900 leading-relaxed">
+                    <p
+                      className={`text-xs sm:text-sm leading-relaxed ${
+                        pipelineStatus === 'quota-exceeded' ? 'text-rose-900' : 'text-amber-900'
+                      }`}
+                    >
                       {statusDetail}
                     </p>
                   </div>
@@ -1268,9 +1383,19 @@ export default function App() {
                           : 'AI Answer Ready'}
                       </span>
                     </div>
-                    <span className="text-xs text-[#52525B] font-mono-tabular">
-                      {activeResult.processingDurationMs} ms · {Math.round(activeResult.confidence * 100)}% confidence
-                    </span>
+                    <div className="flex items-center gap-2 text-xs text-[#52525B] font-mono-tabular">
+                      {activeResult.apiKeyLabel && (
+                        <span
+                          className="px-1.5 py-0.5 rounded border border-[#E5E7EB] bg-[#F7F8FA] text-[10px] font-semibold uppercase tracking-wide text-[#171717]"
+                          title={activeResult.modelUsed ? `Model: ${activeResult.modelUsed}` : undefined}
+                        >
+                          {activeResult.apiKeyLabel}
+                        </span>
+                      )}
+                      <span>
+                        {activeResult.processingDurationMs} ms · {Math.round(activeResult.confidence * 100)}% confidence
+                      </span>
+                    </div>
                   </div>
 
                   {isPartialResult && (
@@ -1319,7 +1444,7 @@ export default function App() {
                               options={item.options}
                               correctOption={item.correctOption}
                               answer={item.answer}
-                              preferredLayout={settings.optionDisplayLayout ?? 'vertical-pairs'}
+                              preferredLayout={settings.optionDisplayLayout ?? 'horizontal-pairs'}
                               onLayoutChange={(nextLayout: OptionDisplayLayout) =>
                                 void handleUpdateSettings({
                                   ...settings,
@@ -1328,14 +1453,27 @@ export default function App() {
                               }
                               ariaLabel={`Question ${qIdx + 1} options`}
                               variant="scanner"
+                              showCorrectBadge
+                              uncertainBadge={isPartialResult}
                             />
                           )}
                           <div className="flex items-start gap-3 pt-1">
-                            {item.correctOption && item.correctOption !== 'N/A' && (
-                              <div className="w-9 h-9 rounded-lg border border-[#16A34A]/30 bg-[#16A34A]/10 text-[#16A34A] font-display font-bold text-sm flex items-center justify-center shrink-0">
-                                {item.correctOption}
-                              </div>
-                            )}
+                            {(() => {
+                              const resolvedItemCode = resolveAlignedCorrectOption(
+                                item.options,
+                                item.correctOption,
+                                item.answer
+                              );
+                              return resolvedItemCode && resolvedItemCode !== 'N/A' ? (
+                                <div className={`w-9 h-9 rounded-lg border font-display font-bold text-sm flex items-center justify-center shrink-0 ${
+                                  isPartialResult
+                                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                    : 'border-[#16A34A]/30 bg-[#16A34A]/10 text-[#16A34A]'
+                                }`}>
+                                  {resolvedItemCode}
+                                </div>
+                              ) : null;
+                            })()}
                             <div className="min-w-0 space-y-0.5">
                               <p className="text-[11px] font-medium text-[#16A34A]">
                                 Answer {qIdx + 1}
@@ -1359,7 +1497,7 @@ export default function App() {
                             options={activeResult.options}
                             correctOption={activeResult.correctOption}
                             answer={activeResult.answer}
-                            preferredLayout={settings.optionDisplayLayout ?? 'vertical-pairs'}
+                            preferredLayout={settings.optionDisplayLayout ?? 'horizontal-pairs'}
                             onLayoutChange={(nextLayout: OptionDisplayLayout) =>
                               void handleUpdateSettings({
                                 ...settings,
@@ -1368,6 +1506,8 @@ export default function App() {
                             }
                             ariaLabel="Answer options"
                             variant="scanner"
+                            showCorrectBadge
+                            uncertainBadge={isPartialResult}
                           />
                         )}
                       </div>
@@ -1375,17 +1515,24 @@ export default function App() {
                       <hr className="border-[#E5E7EB]" />
 
                       <div className="flex items-start gap-3.5">
-                        {activeResult.correctOption && activeResult.correctOption !== 'N/A' && (
-                          <div
-                            className={`w-11 h-11 rounded-xl border font-display font-bold text-base flex items-center justify-center shrink-0 ${
-                              isPartialResult
-                                ? 'bg-amber-50 border-amber-300 text-amber-800'
-                                : 'bg-[#16A34A]/10 border-[#16A34A]/30 text-[#16A34A]'
-                            }`}
-                          >
-                            {activeResult.correctOption}
-                          </div>
-                        )}
+                        {(() => {
+                          const resolvedCode = resolveAlignedCorrectOption(
+                            activeResult.options,
+                            activeResult.correctOption,
+                            activeResult.answer
+                          );
+                          return resolvedCode && resolvedCode !== 'N/A' ? (
+                            <div
+                              className={`w-11 h-11 rounded-xl border font-display font-bold text-base flex items-center justify-center shrink-0 ${
+                                isPartialResult
+                                  ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                  : 'bg-[#16A34A]/10 border-[#16A34A]/30 text-[#16A34A]'
+                              }`}
+                            >
+                              {resolvedCode}
+                            </div>
+                          ) : null;
+                        })()}
                         <div className="min-w-0 space-y-1">
                           <p
                             className={`text-xs font-medium ${
@@ -1401,6 +1548,8 @@ export default function App() {
                       </div>
                     </>
                   )}
+
+                  <VoiceAnswerPanel result={activeResult} />
 
                   {activeStudySession && (
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E5E7EB]">

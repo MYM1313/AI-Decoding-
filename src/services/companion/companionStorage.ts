@@ -1,7 +1,6 @@
 import type { PairedDeviceSession } from '../../types/companion';
 
 const COMPANION_STORAGE_KEY = 'study_companion_device_session_v1';
-const COMPANION_DEVICE_KEY_STORAGE = 'study_companion_client_device_key_v1';
 const LEGACY_SESSION_STORAGE_KEY = 'study_companion_session_v2';
 
 export function generateCryptographicDeviceCredential(): string {
@@ -45,34 +44,6 @@ export const companionStorage = {
     return generateCryptographicDeviceCredential();
   },
 
-  /**
-   * Returns a persistent unique ID for this companion browser/device stored in localStorage.
-   * Preserved across disconnects, refreshes, and reconnects so retries never duplicate device rows.
-   */
-  getOrCreateClientDeviceKey(): string {
-    const storage = getPersistentStorage();
-    if (storage) {
-      try {
-        const existing = storage.getItem(COMPANION_DEVICE_KEY_STORAGE);
-        if (existing && existing.trim().length >= 8) {
-          return existing.trim();
-        }
-      } catch {
-        // Ignore storage read errors
-      }
-    }
-
-    const created = generatePersistentClientId();
-    if (storage) {
-      try {
-        storage.setItem(COMPANION_DEVICE_KEY_STORAGE, created);
-      } catch {
-        // Ignore storage quota errors
-      }
-    }
-    return created;
-  },
-
   loadSession(): PairedDeviceSession | null {
     const storage = getPersistentStorage();
     if (!storage) return null;
@@ -99,9 +70,6 @@ export const companionStorage = {
       return {
         sessionId: item.sessionId,
         deviceId: item.deviceId,
-        ...(typeof item.clientDeviceKey === 'string' && item.clientDeviceKey
-          ? { clientDeviceKey: item.clientDeviceKey }
-          : {}),
         deviceName: typeof item.deviceName === 'string' ? item.deviceName : 'Companion Screen',
         pairingCode: item.pairingCode,
         deviceCredential: item.deviceCredential,

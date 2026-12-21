@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { AnalyzeResponsePayload } from './nvidiaService.ts';
+import type { AnalyzeResponsePayload } from './naraRouterService.ts';
 import { MISSING_VISUAL_OR_PASSAGE_RE } from './practiceVerifier.ts';
 import {
   areQuestionsEquivalent,
@@ -35,6 +35,10 @@ interface CompletedCacheEntry {
 
 interface InFlightLockEntry {
   key: string;
+  fingerprint: string;
+  question: string;
+  options: string[];
+  allowNearMatch: boolean;
   controller: AbortController;
   subscribers: number;
   promise: Promise<AnalyzeResponsePayload>;
@@ -94,10 +98,11 @@ export function resolveServerRequestFingerprint(input: ServerLockKeyInput): {
 
   const imageHash = computeImageSha256Short(input.imageBase64!, input.mimeType ?? 'image/jpeg');
   const hasReliableOcrForImage =
-    cleanQuestion.length >= 12 &&
-    cleanOptions.length >= 2 &&
+    cleanQuestion.length >= 10 &&
     !referencesVisual &&
-    (input.ocrConfidence === undefined || input.ocrConfidence >= 0.55);
+    (input.ocrConfidence === undefined ||
+      input.ocrConfidence >= 0.45 ||
+      (cleanOptions.length >= 2 && cleanQuestion.length >= 14));
 
   if (hasReliableOcrForImage && textFingerprint) {
     return {
@@ -205,6 +210,29 @@ export class PracticeRequestLockManager {
       if (now - entry.completedAtMs > this.ttlMs) continue;
       if (!entry.allowNearMatch) continue;
       if (
+        areQuestionsEquivalent(
+          { fingerprint: entry.fingerprint, question: entry.question, options: entry.options },
+          { fingerprint: textFingerprint || undefined, question: q, options: opts }
+        )
+      ) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  private findEquivalentInFlight(input: ServerLockKeyInput, textFingerprint: string): InFlightLockEntry | null {
+    const q = (input.question ?? '').trim();
+    if (!q || q.length < 6) return null;
+    const opts = input.options ?? [];
+
+    for (const entry of this.inFlight.values()) {
+      if (entry.controller.signal.aborted || !entry.allowNearMatch) continue;
+      if (textFingerprint && entry.fingerprint && entry.fingerprint === textFingerprint) {
+        return entry;
+      }
+      if (
+        entry.question &&
         areQuestionsEquivalent(
           { fingerprint: entry.fingerprint, question: entry.question, options: entry.options },
           { fingerprint: textFingerprint || undefined, question: q, options: opts }
@@ -328,8 +356,8 @@ export class PracticeRequestLockManager {
       };
     }
 
-    // 2. For text-mode requests (or reliable non-visual-dependent queries), check equivalent completed OCR matches
-    if (!resolved.isImageRequest && resolved.allowsTextCrossMatch) {
+    // 2. For any non-visual-dependent request carrying readable text, check equivalent completed OCR matches
+    if (resolved.allowsTextCrossMatch && resolved.textFingerprint) {
       const eqHit = this.findEquivalentCompleted(input, resolved.textFingerprint);
       if (eqHit) {
         this.stats.cacheHits += 1;
@@ -342,8 +370,12 @@ export class PracticeRequestLockManager {
       }
     }
 
-    // 3. Coalesce onto active in-flight lock if the same question/image is already being processed
-    const existing = this.inFlight.get(resolved.lockKey);
+    // 3. Coalesce onto active in-flight lock if the same or OCR-equivalent question/image is already being processed
+    const existing =
+      this.inFlight.get(resolved.lockKey) ??
+      (resolved.allowsTextCrossMatch
+        ? this.findEquivalentInFlight(input, resolved.textFingerprint)
+        : null);
     if (existing && !existing.controller.signal.aborted) {
       this.stats.coalescedHits += 1;
       const result = await this.awaitEntryWithSignal(existing, signal);
@@ -377,6 +409,12 @@ export class PracticeRequestLockManager {
 
     const entry: InFlightLockEntry = {
       key: resolved.lockKey,
+      fingerprint: resolved.textFingerprint,
+      question: (input.question ?? '').trim(),
+      options: Array.isArray(input.options)
+        ? input.options.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+        : [],
+      allowNearMatch: resolved.allowsTextCrossMatch,
       controller,
       subscribers: 0,
       promise: sharedPromise,

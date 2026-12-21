@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AnalyzeResponsePayload } from './nvidiaService.ts';
+import type { AnalyzeResponsePayload } from './naraRouterService.ts';
 import { executeAnalyzePracticeRequest } from './practiceHandler.ts';
 import {
   isCacheableCompletedAnalysis,
@@ -295,3 +295,95 @@ test('Incomplete, unreadable, or abstained answers are not cached so retries exe
   assert.equal(calls, 2);
   assert.equal(third.lockRole, 'cache-hit');
 });
+
+test('image frames with OCR jitter or low confidence coalesce to 1 call; next question sends 2nd call', async () => {
+  const lock = new PracticeRequestLockManager({ ttlMs: 60_000 });
+  let calls = 0;
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  const p1 = lock.runWithLock(
+    {
+      question: 'Which gas do plants absorb during photosynthesis?',
+      options: ['A. Oxygen', 'B. Carbon dioxide'],
+      imageBase64: Buffer.from('frame-noise-1').toString('base64'),
+      mimeType: 'image/jpeg',
+      ocrConfidence: 0.42,
+    },
+    async () => {
+      calls += 1;
+      await gate;
+      return makeSolvedPayload({
+        question: 'Which gas do plants absorb during photosynthesis?',
+        options: ['A. Oxygen', 'B. Carbon dioxide'],
+        correctOption: 'B',
+        answer: 'Carbon dioxide',
+      });
+    }
+  );
+
+  // Concurrent slightly OCR-jittered frame with different JPEG bytes must coalesce
+  const p2 = lock.runWithLock(
+    {
+      question: 'Which gas do plants absorb during photosynthesls?',
+      options: ['A. Oxygen', 'B. Carbon dioxide'],
+      imageBase64: Buffer.from('frame-noise-2-different-bytes').toString('base64'),
+      mimeType: 'image/jpeg',
+      ocrConfidence: 0.48,
+    },
+    async () => {
+      calls += 1;
+      return makeSolvedPayload();
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 10));
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+  assert.equal(r1.lockRole, 'leader');
+  assert.equal(r2.lockRole, 'coalesced');
+  assert.equal(r2.result.answer, 'Carbon dioxide');
+
+  // Repeating the same image question after completion hits cache (still 1 call)
+  const r3 = await lock.runWithLock(
+    {
+      question: 'Which gas do plants absorb during photosynthesis?',
+      options: ['A. Oxygen', 'B. Carbon dioxide'],
+      imageBase64: Buffer.from('frame-noise-3').toString('base64'),
+      mimeType: 'image/jpeg',
+      ocrConfidence: 0.5,
+    },
+    async () => {
+      calls += 1;
+      return makeSolvedPayload();
+    }
+  );
+  assert.equal(calls, 1);
+  assert.equal(r3.lockRole, 'cache-hit');
+
+  // Changing to a genuinely new question triggers the 2nd call
+  const r4 = await lock.runWithLock(
+    {
+      question: 'What is the boiling point of water at sea level?',
+      options: ['A. 90 C', 'B. 100 C'],
+      imageBase64: Buffer.from('frame-q2').toString('base64'),
+      mimeType: 'image/jpeg',
+      ocrConfidence: 0.85,
+    },
+    async () => {
+      calls += 1;
+      return makeSolvedPayload({
+        question: 'What is the boiling point of water at sea level?',
+        options: ['A. 90 C', 'B. 100 C'],
+        correctOption: 'B',
+        answer: '100 C',
+      });
+    }
+  );
+  assert.equal(calls, 2);
+  assert.equal(r4.lockRole, 'leader');
+});
+

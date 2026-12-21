@@ -1,4 +1,4 @@
-export type OptionDisplayLayout = 'vertical-pairs' | 'horizontal-pairs';
+export type OptionDisplayLayout = 'vertical-pairs' | 'horizontal-pairs' | 'stacked';
 
 export interface OptionGridSlot {
   /** Original 0-based index in the input options array (never reordered). */
@@ -73,32 +73,29 @@ export function hasExplicitOptionLabels(options: string[]): boolean {
 }
 
 export function detectOptimalLayoutForQuestion(options: string[]): OptionDisplayLayout {
-  if (options.length === 0) return 'vertical-pairs';
+  if (options.length === 0) return 'horizontal-pairs';
   const maxLen = Math.max(...options.map((o) => o.length));
   const hasNewlines = options.some((o) => o.includes('\n'));
-  const hasEquations = options.some((o) => /[=+\-*/^√∛∫∑±≠≤≥]/.test(o));
-  if (hasNewlines || maxLen > 38 || (hasEquations && maxLen > 22)) {
-    return 'vertical-pairs';
+  if (hasNewlines || maxLen > 65) {
+    return 'stacked';
   }
   return 'horizontal-pairs';
 }
 
 /**
  * Resolves the active display layout:
- * - Layout 1 ('vertical-pairs'):
- *     A -> Top-left (row 1, col 1)
- *     B -> Below A  (row 2, col 1)
- *     C -> Right of A (row 1, col 2)
- *     D -> Below C  (row 2, col 2)
- * - Layout 2 ('horizontal-pairs'):
+ * - Layout 1 ('horizontal-pairs', default):
  *     A -> Top-left (row 1, col 1)
  *     B -> Right of A (row 1, col 2)
  *     C -> Below A  (row 2, col 1)
  *     D -> Below B  (row 2, col 2)
- *
- * When the supplied material has no option labels and the user has not explicitly picked
- * a per-card override, Layout 1 ('vertical-pairs') is always the default arrangement.
- * Otherwise, adjusts automatically by detecting question option characteristics if no preferred override is set.
+ * - Layout 2 ('vertical-pairs'):
+ *     A -> Top-left (row 1, col 1)
+ *     B -> Below A  (row 2, col 1)
+ *     C -> Right of A (row 1, col 2)
+ *     D -> Below C  (row 2, col 2)
+ * - Layout 3 ('stacked'):
+ *     Single-column list from top to bottom (A, B, C, D)
  */
 export function resolveEffectiveOptionLayout(params: {
   options: string[];
@@ -108,14 +105,11 @@ export function resolveEffectiveOptionLayout(params: {
   if (params.cardOverrideLayout) {
     return params.cardOverrideLayout;
   }
-  if (!hasExplicitOptionLabels(params.options)) {
-    return 'vertical-pairs';
-  }
   return params.preferredLayout ?? detectOptimalLayoutForQuestion(params.options);
 }
 
 /**
- * Computes exact 2-column grid positions for each supplied option while strictly
+ * Computes exact grid positions for each supplied option while strictly
  * preserving array order and every option's label-to-text association.
  */
 export function arrangeOptionsForLayout(
@@ -132,7 +126,10 @@ export function arrangeOptionsForLayout(
     let col: 1 | 2;
     let row: number;
 
-    if (layout === 'vertical-pairs') {
+    if (layout === 'stacked') {
+      col = 1;
+      row = idx + 1;
+    } else if (layout === 'vertical-pairs') {
       col = idx < rowsPerColumn ? 1 : 2;
       row = (idx % rowsPerColumn) + 1;
     } else {

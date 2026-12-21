@@ -5,7 +5,9 @@ import type { PairedDeviceRecord, StudySessionRecord } from '../types/companion'
 import { DEFAULT_SCAN_REGION } from '../services/vision/scanGeometry';
 import { DevSupabaseConnectionPanel } from './companion/DevSupabaseConnectionPanel';
 import { SupabaseAuthPanel } from './companion/SupabaseAuthPanel';
+import { AudioDiagnosticTestPanel } from './AudioDiagnosticTestPanel';
 import { ErrorDiagnosticsPanel } from './ErrorDiagnosticsPanel';
+import { NaraRouterDashboard } from './NaraRouterDashboard';
 
 interface SettingsViewProps {
   settings: ScannerSettings;
@@ -49,6 +51,7 @@ export function SettingsView({
   onClearCache,
 }: SettingsViewProps) {
   const [copiedCode, setCopiedCode] = useState(false);
+  const [activeTab, setActiveTab] = useState<'scanner' | 'api'>('scanner');
 
   const handleCopyCode = (code: string) => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -63,15 +66,54 @@ export function SettingsView({
   };
 
   return (
-    <div className="space-y-6 max-w-2xl">
-      <div>
-        <h1 className="text-xl sm:text-2xl font-semibold text-[#171717]">Scanner Settings</h1>
-        <p className="text-sm text-[#52525B] mt-0.5">
-          Configure OCR confidence thresholds, NVIDIA AI token efficiency, scan box defaults, and local storage.
-        </p>
+    <div className={`space-y-6 ${activeTab === 'api' ? 'max-w-5xl' : 'max-w-2xl'}`}>
+      <div className="space-y-4">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-semibold text-[#171717]">Settings</h1>
+          <p className="text-sm text-[#52525B] mt-0.5">
+            Configure OCR confidence thresholds, NaraRouter AI gateway settings, scan box defaults, and local storage.
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          className="inline-flex rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] p-1 gap-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'scanner'}
+            onClick={() => setActiveTab('scanner')}
+            className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'scanner'
+                ? 'bg-white text-[#171717] shadow-xs border border-[#E5E7EB]'
+                : 'text-[#52525B] hover:text-[#171717] border border-transparent'
+            }`}
+          >
+            Scanner Settings
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'api'}
+            onClick={() => setActiveTab('api')}
+            className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'api'
+                ? 'bg-white text-[#171717] shadow-xs border border-[#E5E7EB]'
+                : 'text-[#52525B] hover:text-[#171717] border border-transparent'
+            }`}
+          >
+            NaraRouter API
+          </button>
+        </div>
       </div>
 
-      {/* NVIDIA AI Token Efficiency & Usage Caps */}
+      {activeTab === 'api' ? (
+        <NaraRouterDashboard />
+      ) : (
+        <>
+      {/* NaraRouter AI Token Efficiency & Usage Caps */}
       <section className="rounded-2xl border border-[#E5E7EB] bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -140,7 +182,7 @@ export function SettingsView({
               Max AI Requests Per Session
             </label>
             <p className="text-xs text-[#52525B] mt-0.5">
-              Caps NVIDIA AI API usage per session to respect your quota.
+              Caps NaraRouter AI API usage per session (global server limit is strictly 30 RPM).
             </p>
           </div>
           <select
@@ -177,33 +219,6 @@ export function SettingsView({
             <option value={800}>800 ms (Fast)</option>
             <option value={1500}>1.5 seconds</option>
             <option value={3000}>3 seconds (Default)</option>
-          </select>
-        </div>
-
-        <hr className="border-[#E5E7EB]" />
-
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="max-w-sm">
-            <label htmlFor="option-layout-select" className="text-sm font-medium text-[#171717]">
-              Multiple-Choice Option Layout
-            </label>
-            <p className="text-xs text-[#52525B] mt-0.5">
-              Layout 1 arranges A/B on the left and C/D on the right (also default for unlabeled options). Layout 2 arranges A/B on row 1 and C/D on row 2.
-            </p>
-          </div>
-          <select
-            id="option-layout-select"
-            value={settings.optionDisplayLayout ?? 'vertical-pairs'}
-            onChange={(e) =>
-              updateField(
-                'optionDisplayLayout',
-                e.target.value as 'vertical-pairs' | 'horizontal-pairs'
-              )
-            }
-            className="min-h-[44px] rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-sm text-[#171717]"
-          >
-            <option value="vertical-pairs">Layout 1 — Vertical pairs (Default)</option>
-            <option value="horizontal-pairs">Layout 2 — Horizontal pairs</option>
           </select>
         </div>
       </section>
@@ -511,8 +526,13 @@ export function SettingsView({
         </p>
       </section>
 
+      {/* Standalone Audio Playback Test Panel */}
+      <AudioDiagnosticTestPanel />
+
       {/* Detailed Error Diagnostics Panel */}
       <ErrorDiagnosticsPanel />
+        </>
+      )}
     </div>
   );
 }

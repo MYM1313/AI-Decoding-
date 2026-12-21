@@ -2,21 +2,28 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CAMERA_ZOOM_PRESETS,
+  CAMERA_ZOOM_STORAGE_KEY,
   clampCameraZoom,
   computeTargetHardwareZoom,
+  DEFAULT_CAMERA_ZOOM,
   findPrimaryBackDevice,
   findUltraWideBackDevice,
   formatZoomLabel,
+  loadSavedCameraZoom,
   resolveCameraZoomCapabilities,
   resolveCameraZoomPlan,
+  saveCameraZoom,
 } from './cameraZoom';
 
-test('CAMERA_ZOOM_PRESETS and formatting cover 0.5x to 3.0x accurately', () => {
-  assert.deepEqual([...CAMERA_ZOOM_PRESETS], [0.5, 1.0, 1.1, 1.2, 1.3, 1.5, 2.0, 2.5, 3.0]);
+test('CAMERA_ZOOM_PRESETS and formatting cover 0.5x to 3.0x accurately with 0.95x default', () => {
+  assert.equal(DEFAULT_CAMERA_ZOOM, 0.95);
+  assert.deepEqual([...CAMERA_ZOOM_PRESETS], [0.5, 0.95, 1.0, 1.1, 1.2, 1.3, 1.5, 2.0, 2.5, 3.0]);
   assert.equal(clampCameraZoom(0.1), 0.5);
   assert.equal(clampCameraZoom(5.0), 3.0);
+  assert.equal(clampCameraZoom(Number.NaN), 0.95);
   assert.equal(clampCameraZoom(1.37), 1.37);
   assert.equal(formatZoomLabel(0.5), '0.5×');
+  assert.equal(formatZoomLabel(0.95), '0.95×');
   assert.equal(formatZoomLabel(1), '1.0×');
   assert.equal(formatZoomLabel(1.25), '1.25×');
   assert.equal(formatZoomLabel(3), '3.0×');
@@ -171,4 +178,79 @@ test('resolveCameraZoomPlan avoids restarting camera mid-drag on multi-lens devi
     allowMultiLensSwitch: true,
   });
   assert.equal(commitPlan.requiresLensSwitchTo, 'ultra-wide');
+
+  const default095Plan = resolveCameraZoomPlan({
+    desiredZoom: DEFAULT_CAMERA_ZOOM,
+    capabilities: multiCaps,
+    facingMode: 'environment',
+    activeDeviceId: 'back-main',
+    allowMultiLensSwitch: true,
+  });
+  assert.equal(default095Plan.requiresLensSwitchTo, null);
+  assert.equal(default095Plan.strategy, 'widest-available');
+
+  const sub1HwCaps = resolveCameraZoomCapabilities({
+    zoomRange: { min: 0.9, max: 5, step: 0.05 },
+    devices: [{ deviceId: 'back-main', kind: 'videoinput', label: 'Back Camera' }],
+    facingMode: 'environment',
+    currentDeviceId: 'back-main',
+  });
+  const native095Plan = resolveCameraZoomPlan({
+    desiredZoom: DEFAULT_CAMERA_ZOOM,
+    capabilities: sub1HwCaps,
+    facingMode: 'environment',
+    activeDeviceId: 'back-main',
+  });
+  assert.equal(native095Plan.strategy, 'native-hardware');
+  assert.equal(native095Plan.targetHardwareZoom, 0.95);
+});
+
+test('loadSavedCameraZoom and saveCameraZoom remember the last selected zoom and handle edge cases safely', () => {
+  const map = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+  };
+
+  // First visit with no saved value falls back to default
+  assert.equal(loadSavedCameraZoom(mockStorage), DEFAULT_CAMERA_ZOOM);
+
+  // Saving 0.7 or 0.75 restores the exact same value on next load
+  assert.equal(saveCameraZoom(0.7, mockStorage), 0.7);
+  assert.equal(map.get(CAMERA_ZOOM_STORAGE_KEY), '0.7');
+  assert.equal(loadSavedCameraZoom(mockStorage), 0.7);
+
+  assert.equal(saveCameraZoom(0.75, mockStorage), 0.75);
+  assert.equal(loadSavedCameraZoom(mockStorage), 0.75);
+
+  assert.equal(saveCameraZoom(1.85, mockStorage), 1.85);
+  assert.equal(loadSavedCameraZoom(mockStorage), 1.85);
+
+  // Out-of-bounds values are clamped cleanly
+  assert.equal(saveCameraZoom(0.1, mockStorage), 0.5);
+  assert.equal(loadSavedCameraZoom(mockStorage), 0.5);
+  assert.equal(saveCameraZoom(9.9, mockStorage), 3.0);
+  assert.equal(loadSavedCameraZoom(mockStorage), 3.0);
+
+  // Corrupt or invalid stored values fall back safely
+  map.set(CAMERA_ZOOM_STORAGE_KEY, 'not-a-number');
+  assert.equal(loadSavedCameraZoom(mockStorage), DEFAULT_CAMERA_ZOOM);
+  map.set(CAMERA_ZOOM_STORAGE_KEY, '');
+  assert.equal(loadSavedCameraZoom(mockStorage), DEFAULT_CAMERA_ZOOM);
+
+  // Null or throwing storage never crashes
+  assert.equal(loadSavedCameraZoom(null), DEFAULT_CAMERA_ZOOM);
+  assert.equal(saveCameraZoom(0.7, null), 0.7);
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('quota exceeded');
+    },
+  };
+  assert.equal(loadSavedCameraZoom(throwingStorage), DEFAULT_CAMERA_ZOOM);
+  assert.equal(saveCameraZoom(0.8, throwingStorage), 0.8);
 });

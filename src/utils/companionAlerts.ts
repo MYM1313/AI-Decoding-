@@ -322,6 +322,37 @@ function extractOptionPrefixAndBody(
       body: trimmed.slice(numMatch[0].length).trim().toLowerCase(),
     };
   }
+
+  const romanMatch =
+    /^(?:option\s+[([]?(i{1,3}|iv|v|vi)(?:[).:\]]\s*|\s+(?=\S)|$)|[([]?(i{1,3}|iv|v|vi)[).:\]]\s*|\((i{1,3}|iv|v|vi)\)\s*|\[(i{1,3}|iv|v|vi)\]\s*)/i.exec(
+      trimmed
+    );
+  if (romanMatch) {
+    const rawRoman = (
+      romanMatch[1] ??
+      romanMatch[2] ??
+      romanMatch[3] ??
+      romanMatch[4] ??
+      ''
+    ).toLowerCase();
+    const ROMAN_MAP: Record<string, string> = {
+      i: '1',
+      ii: '2',
+      iii: '3',
+      iv: '4',
+      v: '5',
+      vi: '6',
+    };
+    const num = ROMAN_MAP[rawRoman];
+    if (num) {
+      return {
+        code: num,
+        kind: 'number',
+        body: trimmed.slice(romanMatch[0].length).trim().toLowerCase(),
+      };
+    }
+  }
+
   return { code: null, kind: null, body: trimmed.toLowerCase() };
 }
 
@@ -394,6 +425,40 @@ export function sortOptionsChronologically(options: string[]): string[] {
     .map((p) => p.opt);
 }
 
+function normalizeWordsForMatch(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9.+-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 || /^\d$/.test(w));
+}
+
+function computeTokenOverlapScore(aText: string, bText: string): number {
+  const aTokens = normalizeWordsForMatch(aText);
+  const bTokens = normalizeWordsForMatch(bText);
+  if (aTokens.length === 0 || bTokens.length === 0) return 0;
+  const bSet = new Set(bTokens);
+  const shared = aTokens.filter((tok) => bSet.has(tok)).length;
+  return shared / Math.max(aTokens.length, bTokens.length);
+}
+
+export function extractEmbeddedOptionCode(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const directMatch =
+    /^(?:the\s+)?(?:correct\s+)?(?:answer|option|choice)\s*(?:is|:|-)?\s*[([]?([A-F]|[1-6])(?:[).:\]]|\s|$)/i.exec(
+      trimmed
+    );
+  if (directMatch?.[1]) return directMatch[1].toUpperCase();
+  const inlineMatch =
+    /\b(?:answer|option|choice)\s+(?:is\s+)?[([]?([A-F]|[1-6])[).:\]]?(?=\s|[.,;!?]|$)/i.exec(
+      trimmed
+    );
+  if (inlineMatch?.[1]) return inlineMatch[1].toUpperCase();
+  return null;
+}
+
 /**
  * Ensures the reported correctOption label (A-F or 1-6) matches the actual chronological option
  * whose text matches answer if the code was accidentally shifted (e.g. C reported as B).
@@ -404,17 +469,27 @@ export function resolveAlignedCorrectOption(
   answer?: string
 ): string {
   const rawCode = (correctOption ?? '').trim();
-  if (!rawCode || /^ALERT$/i.test(rawCode) || options.length === 0) {
+  if (/^ALERT$/i.test(rawCode) || options.length === 0) {
     return rawCode || 'N/A';
   }
   const codeParsed = extractOptionPrefixAndBody(rawCode);
+  const embeddedCode =
+    !rawCode || /^N\/A$/i.test(rawCode)
+      ? extractEmbeddedOptionCode(answer ?? '')
+      : extractEmbeddedOptionCode(rawCode);
   const targetCode =
-    /^N\/A$/i.test(rawCode)
-      ? null
-      : codeParsed.code ?? (/^(?:[A-F]|[1-6])$/i.test(rawCode) ? rawCode.toUpperCase() : null);
+    /^N\/A$/i.test(rawCode) || !rawCode
+      ? embeddedCode
+      : codeParsed.code ??
+        (/^(?:[A-F]|[1-6])$/i.test(rawCode) ? rawCode.toUpperCase() : embeddedCode);
 
-  const ansBody = extractOptionPrefixAndBody((answer ?? '').trim()).body.replace(/\s+/g, ' ');
-  if (!ansBody) return targetCode ?? rawCode;
+  const rawAns = (answer ?? '').trim();
+  const ansExtracted = extractOptionPrefixAndBody(rawAns);
+  const ansBody = ansExtracted.body.replace(/\s+/g, ' ');
+  if (!ansBody) {
+    if (!targetCode && ansExtracted.code) return ansExtracted.code;
+    return targetCode ?? (rawCode || 'N/A');
+  }
 
   const parsedOpts = options.map((opt, idx) => {
     const p = extractOptionPrefixAndBody(opt);
@@ -426,7 +501,11 @@ export function resolveAlignedCorrectOption(
 
   if (targetCode) {
     const targetOpt = parsedOpts.find((o) => o.code === targetCode);
-    if (targetOpt && targetOpt.body === ansBody) {
+    if (
+      targetOpt &&
+      (targetOpt.body === ansBody ||
+        computeTokenOverlapScore(targetOpt.body, ansBody) >= 0.65)
+    ) {
       return targetCode;
     }
   }
@@ -434,6 +513,25 @@ export function resolveAlignedCorrectOption(
   const exactMatches = parsedOpts.filter((o) => o.body && o.body === ansBody);
   if (exactMatches.length === 1 && exactMatches[0].code) {
     return exactMatches[0].code;
+  }
+
+  const fuzzyRanked = parsedOpts
+    .map((o) => ({
+      code: o.code,
+      score: o.body ? computeTokenOverlapScore(o.body, ansBody) : 0,
+    }))
+    .sort((a, b) => b.score - a.score);
+  if (
+    fuzzyRanked.length >= 1 &&
+    fuzzyRanked[0].score >= 0.65 &&
+    (fuzzyRanked.length === 1 || fuzzyRanked[0].score - fuzzyRanked[1].score >= 0.25) &&
+    fuzzyRanked[0].code
+  ) {
+    return fuzzyRanked[0].code;
+  }
+
+  if (!targetCode && ansExtracted.code) {
+    return ansExtracted.code;
   }
 
   return targetCode ?? rawCode;
@@ -484,6 +582,37 @@ export function isMatchingCorrectOption(
     }
     const ansParsed = extractOptionPrefixAndBody(rawAns);
     if (ansParsed.body && optParsed.body && ansParsed.body === optParsed.body) {
+      return true;
+    }
+    if (
+      ansParsed.code &&
+      !ansParsed.body &&
+      optParsed.code &&
+      ansParsed.code === optParsed.code
+    ) {
+      return true;
+    }
+    const embeddedAnsCode = extractEmbeddedOptionCode(rawAns);
+    if (embeddedAnsCode) {
+      if (optParsed.code && optParsed.code === embeddedAnsCode) {
+        return true;
+      }
+      if (!optParsed.code) {
+        const embeddedIdx = /^[A-F]$/.test(embeddedAnsCode)
+          ? embeddedAnsCode.charCodeAt(0) - 65
+          : Number(embeddedAnsCode) - 1;
+        if (index === embeddedIdx) {
+          return true;
+        }
+      }
+    }
+    if (
+      ansParsed.body &&
+      optParsed.body &&
+      ansParsed.body.length >= 4 &&
+      optParsed.body.length >= 4 &&
+      computeTokenOverlapScore(optParsed.body, ansParsed.body) >= 0.72
+    ) {
       return true;
     }
   }

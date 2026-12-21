@@ -97,6 +97,12 @@ export interface ParsedMcqQuestion {
   questionFocusBox?: NormalizedBoundingBox;
 }
 
+export interface TokenUsageSummary {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export interface AnalyzeResponse {
   hasQuestion: boolean;
   question: string;
@@ -109,6 +115,11 @@ export interface AnalyzeResponse {
   isIncomplete: boolean;
   items?: SolvedQuestionItem[];
   verification?: VerificationSummary;
+  provider?: 'nararouter' | 'local-fast-path';
+  apiKeyId?: string;
+  apiKeyLabel?: string;
+  modelUsed?: string;
+  usage?: TokenUsageSummary | null;
 }
 
 export interface PracticeResultRecord {
@@ -127,6 +138,11 @@ export interface PracticeResultRecord {
   isIncomplete?: boolean;
   items?: SolvedQuestionItem[];
   verification?: VerificationSummary;
+  provider?: 'nararouter' | 'local-fast-path';
+  apiKeyId?: string;
+  apiKeyLabel?: string;
+  modelUsed?: string;
+  usage?: TokenUsageSummary | null;
   processingDurationMs: number;
   estimatedDurationSeconds?: number;
   countdownStartedAt?: string;
@@ -145,7 +161,7 @@ export interface ScannerSettings {
   analysisMode: AnalysisMode;
   maxOutputTokens: number;
   scanRegion: ScanRegion;
-  optionDisplayLayout?: 'vertical-pairs' | 'horizontal-pairs';
+  optionDisplayLayout?: 'vertical-pairs' | 'horizontal-pairs' | 'stacked';
   companionPairingCode?: string;
   settingsVersion?: number;
 }

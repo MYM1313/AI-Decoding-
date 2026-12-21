@@ -40,19 +40,29 @@ import {
   type VisionJpegCapture,
 } from '../services/vision/frameProcessor';
 import { LocalVisionPipeline } from '../services/vision/localVisionPipeline';
+import { voiceAnswerService } from '../services/audio/voiceAnswerService';
 import {
   computeSceneDelta,
   SceneChangeDetector,
+  shouldAutoTriggerScan,
   type FrameThumbSignature,
 } from '../services/vision/sceneChangeDetector';
 import {
+  canRunAutoPickAttempt,
+  computeAutoPickBackoffMs,
+  shouldSkipAutoPickDuplicate,
+} from '../services/vision/liveScanDedupe';
+import {
   CAMERA_ZOOM_PRESETS,
   clampCameraZoom,
+  DEFAULT_CAMERA_ZOOM,
   formatZoomLabel,
+  loadSavedCameraZoom,
   MAX_CAMERA_ZOOM,
   MIN_CAMERA_ZOOM,
   resolveCameraZoomCapabilities,
   resolveCameraZoomPlan,
+  saveCameraZoom,
   type CameraZoomCapabilities,
 } from '../services/vision/cameraZoom';
 import {
@@ -86,6 +96,10 @@ import {
   computeContentFingerprint,
   hasOptionSequenceGap,
 } from '../utils/mcqParser';
+import {
+  validateImageScanReadiness,
+  validatePracticeTextSubmission,
+} from '../utils/questionValidation';
 import {
   completeQuestionSession,
   findCompletedQuestion,
@@ -127,10 +141,11 @@ interface ContinuousScannerProps {
   onResultReady: (
     record: PracticeResultRecord,
     source: 'live-ai' | 'cached',
-    saveStatus: 'saved' | 'error'
+    saveStatus: 'saved' | 'error',
+    isNewQuestion?: boolean
   ) => void;
   onCompanionAlert?: (alert: ReceivedStudyContent) => void;
-  onAnalysisError: (message: string) => void;
+  onAnalysisError: (message: string | null) => void;
   onUsageUpdate: (next: UsageStats) => void;
   onScanRegionChange: (region: ScanRegion) => void;
   onDiagnosticsChange?: (patch: Partial<PipelineDiagnostics>) => void;
@@ -210,10 +225,10 @@ export function ContinuousScanner({
   const ocrPipelineRef = useRef<LocalVisionPipeline | null>(null);
   const detectorRef = useRef<SceneChangeDetector>(
     new SceneChangeDetector({
-      changeThreshold: Math.max(0.025, settings.changeSensitivity ?? 0.03),
+      changeThreshold: Math.max(0.045, settings.changeSensitivity ?? 0.06),
       motionThreshold: 0.08,
-      requiredStableSamples: (settings.changeSensitivity ?? 0.03) <= 0.035 ? 1 : 2,
-      maxChangingSamples: (settings.changeSensitivity ?? 0.03) <= 0.035 ? 2 : 4,
+      requiredStableSamples: 2,
+      maxChangingSamples: 4,
     })
   );
   const analyzeAbortRef = useRef<AbortController | null>(null);
@@ -234,8 +249,30 @@ export function ContinuousScanner({
   const lastAnsweredOptionsRef = useRef<string[]>(
     initialQuestionSession.activeEntry?.options ?? []
   );
+  const lastAnsweredRawOcrRef = useRef<string>(
+    initialQuestionSession.activeEntry?.result?.recognizedText ?? ''
+  );
+  const lastSolvedAtMsRef = useRef<number>(0);
   const currentParsedQuestionRef = useRef<ParsedMcqQuestion | null>(null);
+  const lastAttemptedOcrFingerprintRef = useRef<string>(
+    initialQuestionSession.activeEntry?.fingerprint ?? ''
+  );
+  const lastAttemptedQuestionRef = useRef<string>(
+    initialQuestionSession.activeEntry?.question ?? ''
+  );
+  const lastAttemptedOptionsRef = useRef<string[]>(
+    initialQuestionSession.activeEntry?.options ?? []
+  );
+  const lastAttemptedRawOcrRef = useRef<string>(
+    initialQuestionSession.activeEntry?.result?.recognizedText ?? ''
+  );
+  const lastAnsweredSignatureRef = useRef<FrameThumbSignature | null>(null);
+  const lastAttemptedSignatureRef = useRef<FrameThumbSignature | null>(null);
   const autoPickHoldUntilRef = useRef<number>(0);
+  const apiBackoffUntilRef = useRef<number>(0);
+  const consecutiveApiFailuresRef = useRef<number>(0);
+  const lastAiAttemptAtRef = useRef<number>(0);
+  const autoAttemptTimestampsRef = useRef<number[]>([]);
   const lastUnreadableAtRef = useRef<number>(0);
   const alertThrottlerRef = useRef<CompanionAlertThrottler>(new CompanionAlertThrottler(8000));
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
@@ -247,7 +284,7 @@ export function ContinuousScanner({
 
   useEffect(() => {
     detectorRef.current.setChangeThreshold(
-      Math.max(0.025, settings.changeSensitivity ?? 0.03)
+      Math.max(0.045, settings.changeSensitivity ?? 0.06)
     );
   }, [settings.changeSensitivity]);
 
@@ -273,7 +310,7 @@ export function ContinuousScanner({
   const [videoDimensions, setVideoDimensions] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchEnabled, setTorchEnabled] = useState(false);
-  const [zoomLevel, setZoomLevel] = useState<number>(1.0);
+  const [zoomLevel, setZoomLevel] = useState<number>(() => loadSavedCameraZoom());
   const [digitalZoomScale, setDigitalZoomScale] = useState<number>(1.0);
   const [zoomSourceKind, setZoomSourceKind] = useState<'native' | 'hybrid' | 'digital' | 'multi-lens'>('native');
   const [isScrubbingZoom, setIsScrubbingZoom] = useState(false);
@@ -312,7 +349,8 @@ export function ContinuousScanner({
   const [, setOverlayHint] = useState<string>('Auto-scanning · Align question inside box');
 
   const isAnalyzingRef = useRef(false);
-  const zoomLevelRef = useRef<number>(1.0);
+  const isCaptureBusyRef = useRef(false);
+  const zoomLevelRef = useRef<number>(zoomLevel);
   zoomLevelRef.current = zoomLevel;
   const digitalZoomScaleRef = useRef<number>(1.0);
   digitalZoomScaleRef.current = digitalZoomScale;
@@ -503,6 +541,7 @@ export function ContinuousScanner({
           // Always lock the frame signature that was actually analyzed rather than
           // whatever newer question the user moved to during OCR/AI latency.
           detectorRef.current.markCaptured(lockSig);
+          lastAnsweredSignatureRef.current = lockSig;
           const sens = settingsRef.current.changeSensitivity ?? 0.03;
           if (
             captureSignature &&
@@ -539,17 +578,37 @@ export function ContinuousScanner({
         return findCompletedQuestion(persisted, { fingerprint: fp, question, options }) !== null;
       };
 
-      const recordAnsweredLock = (fp: string, question: string, options: string[]) => {
+      const recordAnsweredLock = (
+        fp: string,
+        question: string,
+        options: string[],
+        rawOcrText?: string
+      ) => {
         lastAnsweredFingerprintRef.current = fp;
         lastAnsweredQuestionRef.current = question;
         lastAnsweredOptionsRef.current = options;
+        if (rawOcrText && rawOcrText.trim()) {
+          lastAnsweredRawOcrRef.current = rawOcrText.trim();
+          lastAttemptedRawOcrRef.current = rawOcrText.trim();
+        }
+        if (fp) {
+          lastAttemptedOcrFingerprintRef.current = fp;
+        }
+        lastAttemptedQuestionRef.current = question;
+        lastAttemptedOptionsRef.current = options;
+        lastSolvedAtMsRef.current = Date.now();
       };
 
       const handleCompletedDuplicate = (
         matchedEntry: NonNullable<ReturnType<typeof findCompletedQuestion>>['entry'],
         activeFingerprint: string | null
       ) => {
-        recordAnsweredLock(matchedEntry.fingerprint, matchedEntry.question, matchedEntry.options);
+        recordAnsweredLock(
+          matchedEntry.fingerprint,
+          matchedEntry.question,
+          matchedEntry.options,
+          parsed?.rawText || matchedEntry.result?.recognizedText
+        );
         lastUnreadableAtRef.current = 0;
         alertThrottlerRef.current.markResultSynced();
         refreshSceneLock();
@@ -573,7 +632,7 @@ export function ContinuousScanner({
           'Restored completed answer (0 AI tokens used)'
         );
         setOverlayHint('Completed · Move to next question');
-        onResultReady(outcome.preservedResult, 'cached', 'saved');
+        onResultReady(outcome.preservedResult, 'cached', 'saved', true);
       };
 
       const currentSettings = settingsRef.current;
@@ -620,7 +679,8 @@ export function ContinuousScanner({
             recordAnsweredLock(
               outcome.entry.fingerprint,
               outcome.entry.question,
-              outcome.entry.options
+              outcome.entry.options,
+              parsed?.rawText || cached.recognizedText
             );
             lastUnreadableAtRef.current = 0;
             alertThrottlerRef.current.markResultSynced();
@@ -637,7 +697,7 @@ export function ContinuousScanner({
             onUsageUpdate(nextUsage);
             onStatusChange('locked-waiting-next', 'Loaded cached answer (0 AI tokens used)');
             setOverlayHint('Cached answer · Move to next question');
-            onResultReady(outcome.preservedResult, 'cached', 'saved');
+            onResultReady(outcome.preservedResult, 'cached', 'saved', outcome.isNewQuestion);
             return;
           }
         } catch {
@@ -740,7 +800,12 @@ export function ContinuousScanner({
           saveQuestionSessionState(sessionOutcome.state);
           const finalRecord = sessionOutcome.preservedResult;
 
-          recordAnsweredLock(finalRecord.fingerprint, finalRecord.question, finalRecord.options);
+          recordAnsweredLock(
+            finalRecord.fingerprint,
+            finalRecord.question,
+            finalRecord.options,
+            parsed.rawText
+          );
           updateDiag({
             lastApiDurationMs: instantDurationMs,
             lastApiStatus: 'INSTANT VERIFIED',
@@ -762,7 +827,12 @@ export function ContinuousScanner({
             'Instant verified answer — move to next question when ready'
           );
           setOverlayHint('Verified instantly · Move to next');
-          onResultReady(finalRecord, sessionOutcome.isNewQuestion ? 'live-ai' : 'cached', saveStatus);
+          onResultReady(
+            finalRecord,
+            sessionOutcome.isNewQuestion ? 'live-ai' : 'cached',
+            saveStatus,
+            sessionOutcome.isNewQuestion
+          );
           return;
         }
       }
@@ -781,7 +851,7 @@ export function ContinuousScanner({
             /[a-z]\s*[=^_<>≤≥≠]\s*[\da-z(\-]/i.test(textWithoutRanges) ||
             /[√∛∜∫∑∏∂∇±≤≥≠≈⁰-⁹₀-₉_½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒<>]/.test(textWithoutRanges) ||
             /\d\s*\/\s*\d/.test(textWithoutRanges) ||
-            /\b[a-z]\d+\b/i.test(textWithoutRanges))
+            /\b(?!(?:q|p)\d+\b)[a-z]\d+\b/i.test(textWithoutRanges))
       );
       const referencesVisualOrMissingContext = Boolean(
         parsed && MISSING_VISUAL_OR_PASSAGE_RE.test(combinedOcrCheckText)
@@ -818,8 +888,9 @@ export function ContinuousScanner({
             parsed?.validationError ||
             'Your question is not clearly readable in Text-Only mode. Adjust the scan box, switch to Smart Hybrid, or move to the next question.';
           if (triggerSource === 'auto-pick') {
-            autoPickHoldUntilRef.current = Date.now() + 1800;
-            detectorRef.current.reset();
+            autoPickHoldUntilRef.current = Date.now() + 4500;
+            lastAttemptedSignatureRef.current = captureSignature ?? lastAttemptedSignatureRef.current;
+            refreshSceneLock();
           }
           onStatusChange('no-question-in-view', detail);
           setOverlayHint('Align question cleanly inside box');
@@ -835,7 +906,7 @@ export function ContinuousScanner({
         useTextOnly = true;
       } else if (mode === 'smart-hybrid') {
         // Smart-hybrid uses text-only when OCR is pristine, high-confidence, and free of visual math/symbols/diagrams;
-        // when math operators, subscripts, or diagrams exist, it routes with high-res cropped pixels to AI Vision
+        // when math operators, subscripts, or diagrams exist, it routes with compressed cropped pixels to AI Vision
         useTextOnly =
           (ocrIsCleanAndHighConf && !hasRiskyVisualMath && !hasMathOperatorsOrSymbols) ||
           !visionCapture?.base64;
@@ -844,60 +915,71 @@ export function ContinuousScanner({
           !visionCapture?.base64 && Boolean(parsed?.isValidPracticeQuestion && parsed.question?.trim());
       }
 
-      const isLocallyUnreadable =
-        !useTextOnly &&
-        (!visionCapture ||
-          visionCapture.isBlankFrame ||
-          !visionCapture.base64 ||
-          (triggerSource === 'auto-pick' &&
-            visionCapture.visibilityStatus === 'fog-or-severe-blur' &&
-            !(parsed?.isValidPracticeQuestion && parsed.confidence >= 0.70)));
-
-      if (isLocallyUnreadable) {
-        const vis = visionCapture?.visibilityStatus ?? 'blank';
-        let category: ScannerAlertCategory = 'blank-or-dark';
-        let title = 'No Question Visible in Scan Box';
-        let message =
-          'Your question is not visible. Align the question inside the scan box or move to the next question.';
-        let guidance =
-          'The scan area appears blank or lacks readable question text.';
-
-        if (vis === 'fog-or-severe-blur') {
-          category = 'lens-fog-or-blur';
-          title = 'Camera Lens Fogged or Heavily Blurred';
-          message =
-            'Your question is not visible due to camera fog or heavy blur. Wipe the lens, focus, or move to the next question.';
-          guidance =
-            'Detected severe blur or lens haze across the scan region. Adjust distance or clear the lens.';
-        } else if (vis === 'dark') {
-          category = 'blank-or-dark';
-          title = 'Camera Covered or Too Dark';
-          message =
-            'Your question is not visible because the frame is covered or too dark. Improve lighting or turn on the flashlight.';
-          guidance =
-            'Frame brightness is near zero. Uncover the camera lens or add light.';
-        } else if (vis === 'glare') {
-          category = 'glare';
-          title = 'Heavy Glare or Overexposed Screen';
-          message =
-            'Your question is not visible due to bright glare or blank exposure. Tilt the camera slightly or move to the next question.';
-          guidance = 'Strong white glare is washing out the text inside the scan box.';
+      if (useTextOnly && parsed) {
+        const textCheck = validatePracticeTextSubmission({
+          question: parsed.question,
+          options: parsed.options,
+          recognizedText: parsed.rawText,
+        });
+        if (!textCheck.valid) {
+          if (triggerSource === 'auto-pick') {
+            autoPickHoldUntilRef.current = Date.now() + 4500;
+            lastAttemptedSignatureRef.current = captureSignature ?? lastAttemptedSignatureRef.current;
+            refreshSceneLock();
+          }
+          onStatusChange('no-question-in-view', textCheck.reason);
+          setOverlayHint('No readable question detected');
+          emitVisibilityAlert(
+            'unreadable-question',
+            'No Question Detected',
+            textCheck.reason,
+            textCheck.reason,
+            triggerSource !== 'auto-pick'
+          );
+          return;
         }
+      }
 
-        if (triggerSource === 'auto-pick') {
-          autoPickHoldUntilRef.current = Date.now() + 2000;
-          detectorRef.current.reset();
+      if (!useTextOnly) {
+        const imageReadiness = !visionCapture || !visionCapture.base64
+          ? {
+              ready: false,
+              code: 'BLANK_IMAGE' as const,
+              category: 'blank-or-dark' as const,
+              title: 'No Question Visible in Scan Box',
+              message:
+                'No readable question detected. Align a practice question inside the scan box or try a clearer image.',
+              guidance: 'The scan area appears blank or lacks readable question text.',
+            }
+          : validateImageScanReadiness({
+              isBlankFrame: visionCapture.isBlankFrame,
+              visibilityStatus: visionCapture.visibilityStatus,
+              mode,
+              parsed,
+              triggerSource,
+            });
+
+        if (!imageReadiness.ready) {
+          if (triggerSource === 'auto-pick') {
+            autoPickHoldUntilRef.current =
+              Date.now() + (visionCapture?.isBlankFrame ? 2500 : 4500);
+            if (!visionCapture?.isBlankFrame) {
+              lastAttemptedSignatureRef.current =
+                captureSignature ?? lastAttemptedSignatureRef.current;
+              refreshSceneLock();
+            }
+          }
+          onStatusChange('no-question-in-view', imageReadiness.message);
+          setOverlayHint(imageReadiness.title);
+          emitVisibilityAlert(
+            imageReadiness.category,
+            imageReadiness.title,
+            imageReadiness.message,
+            imageReadiness.guidance,
+            triggerSource !== 'auto-pick'
+          );
+          return;
         }
-        onStatusChange('no-question-in-view', message);
-        setOverlayHint(title);
-        emitVisibilityAlert(
-          category,
-          title,
-          message,
-          guidance,
-          triggerSource !== 'auto-pick'
-        );
-        return;
       }
 
       if (visionCapture) {
@@ -905,9 +987,40 @@ export function ContinuousScanner({
       }
 
       const nowMs = Date.now();
+      const autoPickGuard = canRunAutoPickAttempt({
+        triggerSource,
+        nowMs,
+        apiBackoffUntilMs: apiBackoffUntilRef.current,
+        lastAttemptAtMs: Math.max(
+          lastAiAttemptAtRef.current,
+          usageRef.current.lastRequestTimestamp
+        ),
+        cooldownMs: currentSettings.cooldownMs,
+        recentAutoTimestamps: autoAttemptTimestampsRef.current,
+        maxAutoPerMinute: 10,
+      });
+      autoAttemptTimestampsRef.current = autoPickGuard.prunedTimestamps;
+
+      if (!autoPickGuard.allowed) {
+        const waitSec = Math.max(1, Math.ceil(autoPickGuard.waitMs / 1000));
+        onStatusChange(
+          'throttled',
+          autoPickGuard.reason === 'auto-rpm-cap'
+            ? `Paced to prevent RPM spikes · Next auto-scan in ${waitSec}s`
+            : autoPickGuard.reason === 'api-backoff'
+              ? `Backing off after API error · Auto-scan resumes in ${waitSec}s`
+              : `Cooldown active (${waitSec}s remaining)`
+        );
+        setOverlayHint(`Waiting ${waitSec}s...`);
+        return;
+      }
+
       const gate = canTriggerAiAnalysis({
         nowMs,
-        lastRequestMs: usageRef.current.lastRequestTimestamp,
+        lastRequestMs: Math.max(
+          lastAiAttemptAtRef.current,
+          usageRef.current.lastRequestTimestamp
+        ),
         cooldownMs: currentSettings.cooldownMs,
         sessionUsed: usageRef.current.sessionRequests,
         maxSessionRequests: currentSettings.maxRequestsPerSession,
@@ -930,11 +1043,116 @@ export function ContinuousScanner({
         }
       }
 
+      if (
+        triggerSource === 'auto-pick' &&
+        parsed?.isValidPracticeQuestion &&
+        parsed.fingerprint &&
+        !shouldAutoTriggerScan({
+          evalAction: 'auto-pick',
+          currentOcrFingerprint: parsed.fingerprint,
+          lastAttemptedOcrFingerprint: lastAttemptedOcrFingerprintRef.current,
+        })
+      ) {
+        refreshSceneLock();
+        onStatusChange('locked-waiting-next', 'Already checked — move to next question');
+        setOverlayHint('Move to next question');
+        return;
+      }
+
+      if (
+        triggerSource === 'auto-pick' &&
+        parsed?.isValidPracticeQuestion &&
+        (lastAttemptedQuestionRef.current || lastAttemptedOcrFingerprintRef.current) &&
+        !areDistinctPracticeQuestions(
+          {
+            fingerprint: lastAttemptedOcrFingerprintRef.current,
+            question: lastAttemptedQuestionRef.current,
+            options: lastAttemptedOptionsRef.current,
+          },
+          {
+            fingerprint: parsed.fingerprint,
+            question: parsed.question,
+            options: parsed.options,
+          }
+        )
+      ) {
+        refreshSceneLock();
+        onStatusChange('locked-waiting-next', 'Already checked — move to next question');
+        setOverlayHint('Move to next question');
+        return;
+      }
+
+      // Guard against partial/noisy OCR fragments OR minor visual framing shifts re-solving the same question
+      const liveDedupeDecision = shouldSkipAutoPickDuplicate({
+        triggerSource,
+        parsed,
+        captureSignature,
+        lastAnsweredSignature: lastAnsweredSignatureRef.current,
+        lastAttemptedSignature: lastAttemptedSignatureRef.current,
+        lastAnsweredQuestion: lastAnsweredQuestionRef.current,
+        lastAnsweredOptions: lastAnsweredOptionsRef.current,
+        lastAnsweredRawOcr: lastAnsweredRawOcrRef.current,
+        lastAttemptedRawOcr: lastAttemptedRawOcrRef.current,
+        lastSolvedAtMs: lastSolvedAtMsRef.current,
+        lastAttemptedAtMs: lastAiAttemptAtRef.current,
+        nowMs: Date.now(),
+        changeSensitivity: currentSettings.changeSensitivity ?? 0.06,
+        completedEntries: loadQuestionSessionState().completedOrder.map((fp) => {
+          const entry = loadQuestionSessionState().completedByFingerprint[fp];
+          return {
+            fingerprint: fp,
+            question: entry?.question ?? '',
+            options: entry?.options ?? [],
+          };
+        }),
+      });
+      if (liveDedupeDecision.skip) {
+        refreshSceneLock();
+        onStatusChange('locked-waiting-next', 'Already checked — move to next question');
+        setOverlayHint('Answered · Move to next question');
+        return;
+      }
+
+      if (parsed?.isValidPracticeQuestion && parsed.fingerprint) {
+        lastAttemptedOcrFingerprintRef.current = parsed.fingerprint;
+        lastAttemptedQuestionRef.current = parsed.question;
+        lastAttemptedOptionsRef.current = parsed.options;
+      }
+      if (parsed?.rawText?.trim()) {
+        lastAttemptedRawOcrRef.current = parsed.rawText.trim();
+      }
+
+      // Lock the captured frame signature immediately before launching the AI call so camera noise
+      // or OCR flicker cannot queue a duplicate second AI request for the same question.
+      if (triggerSource === 'auto-pick') {
+        refreshSceneLock();
+      }
+
       // Guard against concurrent overlapping requests overwriting newer state
+      if (isAnalyzingRef.current) {
+        return;
+      }
       analyzeAbortRef.current?.abort();
       const controller = new AbortController();
       analyzeAbortRef.current = controller;
       const reqSeq = ++activeRequestSeqRef.current;
+
+      const attemptStartedAt = Date.now();
+      lastAiAttemptAtRef.current = attemptStartedAt;
+      if (captureSignature) {
+        lastAttemptedSignatureRef.current = captureSignature;
+      }
+      if (triggerSource === 'auto-pick') {
+        autoAttemptTimestampsRef.current = [
+          ...autoAttemptTimestampsRef.current.filter((ts) => ts > attemptStartedAt - 60_000),
+          attemptStartedAt,
+        ];
+      }
+      usageRef.current = {
+        ...usageRef.current,
+        lastRequestTimestamp: attemptStartedAt,
+      };
+      onUsageUpdate(usageRef.current);
 
       isAnalyzingRef.current = true;
       setIsAnalyzing(true);
@@ -954,138 +1172,41 @@ export function ContinuousScanner({
         classifyQuestionComplexity(parsed!.question, parsed!.options) === 'simple';
       const inputChars =
         (parsed?.question.length ?? 0) + (parsed?.options.join(' ').length ?? 0);
-      const minNeededForInput = inputChars > 0 ? Math.ceil(inputChars / 2.2) + 260 : 320;
+      const minNeededForInput = inputChars > 0 ? Math.ceil(inputChars / 2.2) + 140 : 240;
       const effectiveTokenBudget = isMulti
-        ? Math.max(currentSettings.maxOutputTokens ?? 500, minNeededForInput, 900)
+        ? Math.max(currentSettings.maxOutputTokens ?? 260, minNeededForInput, 560)
         : isSimpleText && inputChars <= 160
-          ? Math.min(currentSettings.maxOutputTokens ?? 500, 320)
-          : Math.max(currentSettings.maxOutputTokens ?? 500, minNeededForInput, 520);
-      let usedMode: 'ocr-text' | 'vision-crop' = useTextOnly ? 'ocr-text' : 'vision-crop';
+          ? Math.min(currentSettings.maxOutputTokens ?? 260, 180)
+          : Math.max(currentSettings.maxOutputTokens ?? 260, minNeededForInput, 280);
+      const usedMode: 'ocr-text' | 'vision-crop' = useTextOnly ? 'ocr-text' : 'vision-crop';
 
       try {
-        const canFallbackToVision = Boolean(
-          visionCapture && !visionCapture.isBlankFrame && visionCapture.base64
-        );
-
-        let apiRes;
-        try {
-          apiRes = await analyzePracticeQuestionRequest(
-            useTextOnly && parsed
-              ? {
-                  question: parsed.question,
-                  options: parsed.options,
-                  recognizedText: parsed.rawText,
-                  ocrConfidence: parsed.confidence,
-                  maxOutputTokens: effectiveTokenBudget,
-                }
-              : {
-                  imageBase64: visionCapture!.base64,
-                  mimeType: visionCapture!.mimeType,
-                  question: parsed?.question || undefined,
-                  options: parsed?.options?.length ? parsed.options : undefined,
-                  recognizedText: parsed?.rawText || undefined,
-                  ocrConfidence: parsed?.confidence,
-                  maxOutputTokens: effectiveTokenBudget,
-                },
-            { signal: controller.signal }
-          );
-        } catch (primaryErr: unknown) {
-          if (primaryErr instanceof DOMException && primaryErr.name === 'AbortError') {
-            throw primaryErr;
-          }
-          const isTruncatedOrMalformed =
-            primaryErr instanceof PracticeApiError &&
-            primaryErr.code !== 'TIMEOUT' &&
-            primaryErr.code !== 'QUOTA_EXCEEDED' &&
-            (/truncated|unexpected analysis format|malformed/i.test(primaryErr.message) ||
-              primaryErr.code === 'INVALID_RESPONSE');
-
-          const shouldSkipVisionFallback =
-            primaryErr instanceof PracticeApiError &&
-            (primaryErr.code === 'QUOTA_EXCEEDED' ||
-              primaryErr.code === 'NETWORK_ERROR' ||
-              primaryErr.code === 'TIMEOUT' ||
-              (primaryErr.status !== undefined &&
-                primaryErr.status !== 422 &&
-                primaryErr.code !== 'INVALID_RESPONSE'));
-
-          if (isTruncatedOrMalformed && effectiveTokenBudget < 1200) {
-            const boostedBudget = Math.min(1600, Math.max(effectiveTokenBudget * 2, 1100));
-            devWarn('auto-recover-token-boost', {
-              mode: usedMode,
-              prevBudget: effectiveTokenBudget,
-              boostedBudget,
-            });
-            apiRes = await analyzePracticeQuestionRequest(
-              useTextOnly && parsed
-                ? {
-                    question: parsed.question,
-                    options: parsed.options,
-                    recognizedText: parsed.rawText,
-                    ocrConfidence: parsed.confidence,
-                    maxOutputTokens: boostedBudget,
-                  }
-                : {
-                    imageBase64: visionCapture!.base64,
-                    mimeType: visionCapture!.mimeType,
-                    question: parsed?.question || undefined,
-                    options: parsed?.options?.length ? parsed.options : undefined,
-                    recognizedText: parsed?.rawText || undefined,
-                    ocrConfidence: parsed?.confidence,
-                    maxOutputTokens: boostedBudget,
-                  },
-              { signal: controller.signal }
-            );
-          } else if (!shouldSkipVisionFallback && useTextOnly && canFallbackToVision) {
-            devWarn('auto-recover-ocr-to-vision', {
-              reason: primaryErr instanceof Error ? primaryErr.message : 'primary OCR text failed',
-            });
-            onStatusChange('processing-question', 'Refining with cropped Vision AI...');
-            setOverlayHint('Auto-refining with Vision...');
-            usedMode = 'vision-crop';
-            apiRes = await analyzePracticeQuestionRequest(
-              {
+        // Strictly send at most 1 AI request per question — never follow up with token-boost retries,
+        // automatic OCR-to-vision second calls, or post-response verification calls.
+        const apiRes = await analyzePracticeQuestionRequest(
+          useTextOnly && parsed
+            ? {
+                question: parsed.question,
+                options: parsed.options,
+                ...(parsed.options.length === 0 ? { recognizedText: parsed.rawText } : {}),
+                ocrConfidence: parsed.confidence,
+                maxOutputTokens: effectiveTokenBudget,
+              }
+            : {
                 imageBase64: visionCapture!.base64,
                 mimeType: visionCapture!.mimeType,
                 question: parsed?.question || undefined,
                 options: parsed?.options?.length ? parsed.options : undefined,
-                recognizedText: parsed?.rawText || undefined,
                 ocrConfidence: parsed?.confidence,
-                maxOutputTokens: Math.max(effectiveTokenBudget, 900),
+                maxOutputTokens: effectiveTokenBudget,
               },
-              { signal: controller.signal }
-            );
-          } else {
-            throw primaryErr;
-          }
-        }
-
-        // If OCR-text call returned no question (or marked incomplete in smart-hybrid) while a cropped image is ready, auto-retry Vision once
-        if (
-          useTextOnly &&
-          usedMode === 'ocr-text' &&
-          (!apiRes.data.hasQuestion ||
-            !apiRes.data.question ||
-            (mode === 'smart-hybrid' && apiRes.data.isIncomplete)) &&
-          canFallbackToVision
-        ) {
-          onStatusChange('processing-question', 'Verifying cropped image with Vision AI...');
-          usedMode = 'vision-crop';
-          apiRes = await analyzePracticeQuestionRequest(
-            {
-              imageBase64: visionCapture!.base64,
-              mimeType: visionCapture!.mimeType,
-              question: parsed?.question || undefined,
-              options: parsed?.options?.length ? parsed.options : undefined,
-              recognizedText: parsed?.rawText || undefined,
-              ocrConfidence: parsed?.confidence,
-              maxOutputTokens: Math.max(effectiveTokenBudget, 780),
-            },
-            { signal: controller.signal }
-          );
-        }
+          { signal: controller.signal }
+        );
 
         if (!mountedRef.current || reqSeq !== activeRequestSeqRef.current) return;
+
+        consecutiveApiFailuresRef.current = 0;
+        apiBackoffUntilRef.current = 0;
 
         const nextUsage: UsageStats = {
           ...usageRef.current,
@@ -1107,9 +1228,10 @@ export function ContinuousScanner({
             apiRes.data.explanation?.trim() ||
             'The question could not be read due to heavy blur, camera fog, lighting, or framing. Adjust the camera/scan box or move to the next question.';
           lastUnreadableAtRef.current = Date.now();
-          autoPickHoldUntilRef.current = Date.now() + 2600;
+          autoPickHoldUntilRef.current = Date.now() + 4500;
+          refreshSceneLock();
           onStatusChange('no-question-in-view', unreadableMessage);
-          setOverlayHint('Not visible · Adjust box or move to next');
+          setOverlayHint('Not visible · Move to next question');
           emitVisibilityAlert(
             'unreadable-question',
             'Question Not Visible',
@@ -1136,10 +1258,19 @@ export function ContinuousScanner({
           .join(' ')
           .trim();
 
+        const solvedFromImage =
+          usedMode === 'vision-crop' &&
+          !apiRes.data.isIncomplete &&
+          !apiRes.data.verification?.abstained &&
+          Boolean((apiRes.data.answer ?? '').trim()) &&
+          !/^(?:no question detected|unable to determine)/i.test((apiRes.data.answer ?? '').trim());
+        const resolvedIsIncomplete = solvedFromImage
+          ? false
+          : apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete);
+
         const isUncertain =
-          apiRes.data.isIncomplete ||
-          Boolean(apiRes.data.ambiguity) ||
-          Boolean(parsed?.isIncomplete);
+          resolvedIsIncomplete ||
+          Boolean(apiRes.data.ambiguity);
 
         onParsedQuestionChange({
           rawText:
@@ -1150,7 +1281,7 @@ export function ContinuousScanner({
           confidence: parsed?.confidence ?? apiRes.data.confidence,
           isValidPracticeQuestion: true,
           isUncertain,
-          isIncomplete: apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete),
+          isIncomplete: resolvedIsIncomplete,
           uncertaintyReasons: combinedAmbiguity ? [combinedAmbiguity] : [],
           fingerprint,
         });
@@ -1195,9 +1326,14 @@ export function ContinuousScanner({
           explanation: apiRes.data.explanation,
           confidence: apiRes.data.confidence,
           ambiguity: combinedAmbiguity || undefined,
-          isIncomplete: apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete),
+          isIncomplete: resolvedIsIncomplete,
           items: apiRes.data.items,
           verification: apiRes.data.verification,
+          provider: apiRes.data.provider,
+          apiKeyId: apiRes.data.apiKeyId,
+          apiKeyLabel: apiRes.data.apiKeyLabel,
+          modelUsed: apiRes.data.modelUsed,
+          usage: apiRes.data.usage,
           processingDurationMs: apiRes.durationMs,
           timestamp: new Date().toISOString(),
           savedImageDataUrl:
@@ -1210,7 +1346,12 @@ export function ContinuousScanner({
         saveQuestionSessionState(sessionOutcome.state);
         const record = sessionOutcome.preservedResult;
 
-        recordAnsweredLock(record.fingerprint, record.question, record.options);
+        recordAnsweredLock(
+          record.fingerprint,
+          record.question,
+          record.options,
+          parsed?.rawText || record.recognizedText
+        );
 
         let saveStatus: 'saved' | 'error' = 'saved';
         if (sessionOutcome.isNewQuestion) {
@@ -1228,7 +1369,12 @@ export function ContinuousScanner({
           'Answered — move to next question when ready'
         );
         setOverlayHint('Answered · Move to next question');
-        onResultReady(record, sessionOutcome.isNewQuestion ? 'live-ai' : 'cached', saveStatus);
+        onResultReady(
+          record,
+          sessionOutcome.isNewQuestion ? 'live-ai' : 'cached',
+          saveStatus,
+          sessionOutcome.isNewQuestion
+        );
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           if (mountedRef.current && reqSeq === activeRequestSeqRef.current) {
@@ -1241,57 +1387,99 @@ export function ContinuousScanner({
         }
         if (err instanceof PracticeApiError) {
           updateDiag({ lastApiStatus: `${err.code}${err.status ? ` (${err.status})` : ''}` });
-          if (err.code === 'NETWORK_ERROR') {
+          if (triggerSource === 'auto-pick') {
+            refreshSceneLock();
+          }
+          consecutiveApiFailuresRef.current += 1;
+          const backoffMs = computeAutoPickBackoffMs(
+            err.code,
+            err.retryAfterMs,
+            consecutiveApiFailuresRef.current
+          );
+          const backoffUntil = Date.now() + backoffMs;
+          apiBackoffUntilRef.current = backoffUntil;
+          autoPickHoldUntilRef.current = backoffUntil;
+
+          if (err.code === 'QUOTA_EXCEEDED') {
+            onAnalysisError(null);
+            onStatusChange('quota-exceeded', 'AI tokens over · Scanning stays active');
+            voiceAnswerService.announceTokensOver();
+            setOverlayHint('AI tokens over · Move to next question');
+            return;
+          }
+          if (err.code === 'RATE_LIMITED') {
+            const waitSec = Math.max(1, Math.ceil(backoffMs / 1000));
+            onStatusChange('throttled', `Rate limit (30/min) · Auto-scan paused for ${waitSec}s`);
+          } else if (err.code === 'NETWORK_ERROR') {
             onStatusChange('network-error', err.message);
-            autoPickHoldUntilRef.current = Date.now() + 3500;
-            detectorRef.current.reset();
-          } else if (err.code === 'QUOTA_EXCEEDED') {
-            const backoffMs = err.retryAfterMs ?? 8000;
-            onStatusChange('quota-exceeded', err.message);
-            autoPickHoldUntilRef.current = Date.now() + backoffMs;
           } else if (err.code === 'TIMEOUT') {
             onStatusChange('error', err.message);
-            autoPickHoldUntilRef.current = Date.now() + 10000;
-            detectorRef.current.reset();
+          } else if (err.code === 'PROVIDER_UNAVAILABLE') {
+            const waitSec = Math.max(1, Math.ceil(backoffMs / 1000));
+            onStatusChange('error', `Provider busy (503) · Auto-scan paused for ${waitSec}s`);
+          } else if (err.code === 'AUTH_ERROR' || err.code === 'PERMISSION_DENIED') {
+            onStatusChange('error', err.message);
           } else {
             onStatusChange('error', err.message);
-            autoPickHoldUntilRef.current = Date.now() + 3000;
-            detectorRef.current.reset();
           }
           onAnalysisError(err.message);
           emitVisibilityAlert(
             'network-or-api',
-            err.code === 'QUOTA_EXCEEDED'
-              ? 'AI Rate Limit Reached — Auto-Cooling Down'
-              : err.code === 'TIMEOUT'
-                ? 'AI Request Timed Out'
-                : 'Temporary AI / Network Issue',
+            err.code === 'RATE_LIMITED'
+              ? 'Request Rate Limit Reached (30 RPM)'
+              : err.code === 'PROVIDER_UNAVAILABLE'
+                ? 'NaraRouter Provider Temporarily Unavailable (503)'
+                : err.code === 'MODEL_UNAVAILABLE'
+                  ? 'Configured AI Model Unavailable'
+                  : err.code === 'AUTH_ERROR'
+                    ? 'API Authentication Failed (401)'
+                    : err.code === 'PERMISSION_DENIED'
+                      ? 'API Permission Denied (403)'
+                      : err.code === 'TIMEOUT'
+                        ? 'AI Request Timed Out'
+                        : 'Temporary AI / Network Issue',
             err.message,
-            err.code === 'TIMEOUT'
-              ? 'Use Retry Analysis or Review / Edit to submit question text directly.'
-              : 'Scanning continues automatically and will retry shortly without manual restart.',
+            err.code === 'RATE_LIMITED'
+              ? 'The 30 requests/minute global cap is active. Wait briefly before scanning the next question (keys are NOT rotated for RPM limits).'
+              : err.code === 'PROVIDER_UNAVAILABLE'
+                ? 'Upstream NaraRouter service returned HTTP 503. Wait briefly and tap Scan Now, or submit via Review / Edit.'
+                : err.code === 'TIMEOUT'
+                  ? 'Tap Scan Now or use Review / Edit to submit question text directly.'
+                  : err.code === 'AUTH_ERROR' || err.code === 'PERMISSION_DENIED'
+                    ? 'Open Settings -> NaraRouter API to check server environment credentials.'
+                    : 'Locked on current frame — tap Scan Now or move to the next question.',
             triggerSource !== 'auto-pick'
           );
           setOverlayHint(
-            err.code === 'TIMEOUT'
-              ? 'Timed out · Hold steady or retry'
-              : 'Auto-retrying · Hold steady over question'
+            err.code === 'RATE_LIMITED'
+              ? '30/min rate limit · Wait briefly'
+              : err.code === 'PROVIDER_UNAVAILABLE'
+                ? 'Provider unavailable (503) · Retry shortly'
+                : err.code === 'TIMEOUT'
+                  ? 'Timed out · Move to next or tap Scan Now'
+                  : 'Request failed · Move to next or tap Scan Now'
           );
         } else {
           const message = err instanceof Error ? err.message : 'Failed to analyze question.';
           updateDiag({ lastApiStatus: 'ERROR' });
+          if (triggerSource === 'auto-pick') {
+            refreshSceneLock();
+          }
+          consecutiveApiFailuresRef.current += 1;
+          const backoffUntil =
+            Date.now() + computeAutoPickBackoffMs('ERROR', undefined, consecutiveApiFailuresRef.current);
+          apiBackoffUntilRef.current = backoffUntil;
+          autoPickHoldUntilRef.current = backoffUntil;
           onStatusChange('error', message);
           onAnalysisError(message);
-          autoPickHoldUntilRef.current = Date.now() + 3000;
-          detectorRef.current.reset();
           emitVisibilityAlert(
             'network-or-api',
             'Temporary Processing Delay',
             message,
-            'Scanning continues automatically and will retry on the next frame.',
+            'Locked on current question — tap Scan Now or move to the next question.',
             triggerSource !== 'auto-pick'
           );
-          setOverlayHint('Auto-retrying · Hold steady over question');
+          setOverlayHint('Move to next or tap Scan Now');
         }
       } finally {
         if (reqSeq === activeRequestSeqRef.current) {
@@ -1319,7 +1507,9 @@ export function ContinuousScanner({
       triggerSource: 'auto-pick' | 'manual',
       initialSignature?: FrameThumbSignature | null
     ) => {
-      if (!isVideoElementReady(video) || isAnalyzingRef.current) return;
+      if (!isVideoElementReady(video) || isAnalyzingRef.current || isCaptureBusyRef.current) return;
+      isCaptureBusyRef.current = true;
+      try {
 
       const currentSettings = settingsRef.current;
       const mode = currentSettings.analysisMode ?? 'smart-hybrid';
@@ -1337,7 +1527,7 @@ export function ContinuousScanner({
 
       // Capture cropped JPEG synchronously before async OCR so the exact frame matches
       let visionCapture: VisionJpegCapture | null = null;
-      const visionMaxDim = Math.min(currentSettings.imageMaxDimension, 1280);
+      const visionMaxDim = Math.min(currentSettings.imageMaxDimension, 1024);
       const ocrMaxDim = Math.max(
         1280,
         Math.min(1600, currentSettings.imageMaxDimension >= 1024 ? 1440 : 1280)
@@ -1348,7 +1538,7 @@ export function ContinuousScanner({
           video.videoWidth,
           video.videoHeight,
           visionMaxDim,
-          0.85,
+          0.80,
           {
             scanRegion: currentSettings.scanRegion,
             objectFit: 'cover',
@@ -1422,6 +1612,9 @@ export function ContinuousScanner({
         ocrDurationMs,
         captureSignature,
       });
+      } finally {
+        isCaptureBusyRef.current = false;
+      }
     },
     [getOcrPipeline, onStatusChange, processRecognizedQuestion]
   );
@@ -1496,6 +1689,13 @@ export function ContinuousScanner({
         return;
       }
 
+      if (opts?.forceRestart) {
+        permissionGrantedSessionRef.current = false;
+        permissionStateRef.current = 'prompt';
+        setPermissionState('prompt');
+        stopTracks();
+      }
+
       const targetFacing = opts?.facing ?? facingMode;
       const targetDeviceId = opts?.deviceId !== undefined ? opts.deviceId : selectedDeviceId;
       const activeTrack = streamRef.current?.getVideoTracks()?.[0];
@@ -1538,7 +1738,9 @@ export function ContinuousScanner({
         }
       }
 
-      stopTracks();
+      if (!opts?.forceRestart) {
+        stopTracks();
+      }
       detectorRef.current.reset();
       const myAcquireId = acquireIdRef.current;
 
@@ -1860,8 +2062,33 @@ export function ContinuousScanner({
     }
     zoomDetectorResetTimerRef.current = setTimeout(() => {
       zoomDetectorResetTimerRef.current = null;
-      currentParsedQuestionRef.current = null;
-      detectorRef.current.reset();
+      const v = videoRef.current;
+      // Preserve locked/answered state across zoom changes by re-anchoring to the new zoom framing
+      // instead of resetting to 'waiting-initial' (which would re-trigger auto-pick on the same question).
+      if (
+        (detectorRef.current.currentState === 'locked' ||
+          lastAnsweredQuestionRef.current ||
+          lastAttemptedSignatureRef.current) &&
+        v &&
+        isVideoElementReady(v)
+      ) {
+        const newZoomedSig = sampleVideoSignature(
+          v,
+          settingsRef.current.scanRegion,
+          'cover',
+          digitalZoomScaleRef.current
+        );
+        if (newZoomedSig && !newZoomedSig.isBlank) {
+          detectorRef.current.markCaptured(newZoomedSig);
+          lastAnsweredSignatureRef.current = newZoomedSig;
+          lastAttemptedSignatureRef.current = newZoomedSig;
+          return;
+        }
+      }
+      if (detectorRef.current.currentState !== 'locked') {
+        currentParsedQuestionRef.current = null;
+        detectorRef.current.reset();
+      }
     }, 240);
   }, []);
 
@@ -1989,7 +2216,7 @@ export function ContinuousScanner({
               : 'native'
       );
 
-      if (plan.strategy === 'widest-available' && clamped < 1.0) {
+      if (plan.strategy === 'widest-available' && clamped < 0.85) {
         setZoomNotice('Widest lens active · 0.5× hardware unavailable');
       } else {
         setZoomNotice(null);
@@ -2013,7 +2240,7 @@ export function ContinuousScanner({
     (nextZoom: number) => {
       autoOptimizerRef.current.onManualZoomChanged();
 
-      const target = clampCameraZoom(nextZoom);
+      const target = saveCameraZoom(nextZoom);
       if (zoomPresetAnimRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(zoomPresetAnimRafRef.current);
         zoomPresetAnimRafRef.current = null;
@@ -2140,22 +2367,7 @@ export function ContinuousScanner({
     }
 
     const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        analyzeAbortRef.current?.abort();
-        activeRequestSeqRef.current += 1;
-        isAnalyzingRef.current = false;
-        setIsAnalyzing(false);
-        if (streamRef.current) {
-          stopTracks();
-          setCameraState('interrupted');
-          updateDiag({ cameraState: 'interrupted' });
-          setCameraError(
-            'Camera paused automatically when tab went to background or screen locked.'
-          );
-          setCameraSettingsSteps([]);
-          onStatusChange('paused', 'Paused while tab was hidden — click Resume Camera');
-        }
-      }
+      // Continuous non-stop operation: never pause camera stream on visibility change
     };
 
     const handlePageHide = () => {
@@ -2171,7 +2383,9 @@ export function ContinuousScanner({
 
     const handleOnline = () => {
       setIsOffline(false);
-      detectorRef.current.reset();
+      if (detectorRef.current.currentState !== 'locked' && !lastAnsweredQuestionRef.current) {
+        detectorRef.current.reset();
+      }
       if (streamRef.current) {
         onStatusChange('watching-scene', 'Connection restored — auto-scanning active');
         setOverlayHint('Connection restored · Auto-scanning');
@@ -2216,15 +2430,6 @@ export function ContinuousScanner({
       if (cancelled || !mountedRef.current) return;
 
       try {
-        // Periodic recovery if an unreadable frame stayed in front of camera for >10s
-        if (
-          lastUnreadableAtRef.current > 0 &&
-          Date.now() - lastUnreadableAtRef.current > 10000
-        ) {
-          lastUnreadableAtRef.current = 0;
-          detectorRef.current.reset();
-        }
-
         const video = videoRef.current;
         if (
           video &&
@@ -2249,18 +2454,25 @@ export function ContinuousScanner({
             setLiveImageQuality(quality.qualityScore);
 
             const evalResult = detectorRef.current.evaluateFrame(signature, isAnalyzingRef.current);
-            const currentSens = settingsRef.current.changeSensitivity ?? 0.03;
+            const currentSens = Math.max(0.045, settingsRef.current.changeSensitivity ?? 0.06);
             const sceneChanged =
-              evalResult.sceneDelta >= currentSens || evalResult.action === 'auto-pick';
+              evalResult.state === 'changing' ||
+              evalResult.action === 'auto-pick' ||
+              evalResult.sceneDelta >= currentSens;
+            const majorSceneChanged = evalResult.sceneDelta >= Math.max(0.14, currentSens * 2.2);
 
             if (sceneChanged) {
-              autoPickHoldUntilRef.current = 0;
+              // Only clear local unreadable-frame hold on a genuine major page/scene switch;
+              // NEVER let scene jitter cancel an active API rate-limit / 503 outage backoff.
+              if (majorSceneChanged) {
+                autoPickHoldUntilRef.current = 0;
+              }
               currentParsedQuestionRef.current = null;
               autoOptimizerRef.current.onNewPageDetected(nowMs, zoomLevelRef.current);
               setLiveOcrConfidence(0);
             }
 
-            if (nowMs >= autoPickHoldUntilRef.current) {
+            if (nowMs >= apiBackoffUntilRef.current && nowMs >= autoPickHoldUntilRef.current) {
               const unstable =
                 evalResult.motionDelta > 0.12 ||
                 evalResult.reason === 'scene-changing' ||
@@ -2285,7 +2497,7 @@ export function ContinuousScanner({
                 nowMs,
                 quality,
                 currentZoom: zoomLevelRef.current,
-                minAutoZoom: 1.0,
+                minAutoZoom: DEFAULT_CAMERA_ZOOM,
                 maxAutoZoom: MAX_CAMERA_ZOOM,
                 isBlankFrame: evalResult.action === 'skip-blank',
                 isMotionUnstable: unstable,
@@ -2313,14 +2525,21 @@ export function ContinuousScanner({
                     : 'Blank area in scan box. Align a question inside the box or move to the next question.';
                 setOverlayHint(title);
                 onStatusChange('no-question-in-view', msg);
-              } else {
-                const isFastMotion =
-                  evalResult.action === 'wait-motion' && evalResult.motionDelta >= 0.08;
-                const alreadyAnsweredLockedScene =
-                  evalResult.action === 'hold' &&
-                  Boolean(lastAnsweredFingerprintRef.current || lastAnsweredQuestionRef.current);
-
-                if (!isFastMotion && !alreadyAnsweredLockedScene) {
+              } else if (shouldAutoTriggerScan({ evalAction: evalResult.action })) {
+                const tickGuard = canRunAutoPickAttempt({
+                  triggerSource: 'auto-pick',
+                  nowMs,
+                  apiBackoffUntilMs: apiBackoffUntilRef.current,
+                  lastAttemptAtMs: Math.max(
+                    lastAiAttemptAtRef.current,
+                    usageRef.current.lastRequestTimestamp
+                  ),
+                  cooldownMs: settingsRef.current.cooldownMs,
+                  recentAutoTimestamps: autoAttemptTimestampsRef.current,
+                  maxAutoPerMinute: 10,
+                });
+                autoAttemptTimestampsRef.current = tickGuard.prunedTimestamps;
+                if (tickGuard.allowed) {
                   await runLiveFrameCapturePipeline(video, 'auto-pick', signature);
                 }
               }
@@ -2364,20 +2583,8 @@ export function ContinuousScanner({
   ]);
 
   const handleStopOrStartCamera = () => {
-    if (cameraState === 'active') {
-      analyzeAbortRef.current?.abort();
-      activeRequestSeqRef.current += 1;
-      isAnalyzingRef.current = false;
-      setIsAnalyzing(false);
-      stopTracks();
-      detectorRef.current.reset();
-      setCameraState('stopped');
-      updateDiag({ cameraState: 'stopped', detectorState: 'idle' });
-      setCameraError('Camera stopped. Click Start Camera to resume scanning.');
-      onStatusChange('paused', 'Camera stopped');
-    } else {
-      void startCameraStream();
-    }
+    // Continuous non-stop operation: camera cannot be paused or stopped
+    void startCameraStream({ forceRestart: true });
   };
 
   const handleDoubleTapFocus = useCallback(
@@ -2546,8 +2753,19 @@ export function ContinuousScanner({
 
   const handleManualPickNow = () => {
     const video = videoRef.current;
-    if (!video || !isVideoElementReady(video) || isAnalyzingRef.current) return;
+    if (!video || !isVideoElementReady(video) || isAnalyzingRef.current || isCaptureBusyRef.current) return;
 
+    apiBackoffUntilRef.current = 0;
+    autoPickHoldUntilRef.current = 0;
+    consecutiveApiFailuresRef.current = 0;
+    lastAttemptedOcrFingerprintRef.current = '';
+    lastAttemptedQuestionRef.current = '';
+    lastAttemptedOptionsRef.current = [];
+    lastAttemptedRawOcrRef.current = '';
+    lastAnsweredRawOcrRef.current = '';
+    lastSolvedAtMsRef.current = 0;
+    lastAnsweredSignatureRef.current = null;
+    lastAttemptedSignatureRef.current = null;
     const sig = sampleVideoSignature(
       video,
       settings.scanRegion,
@@ -2581,8 +2799,9 @@ export function ContinuousScanner({
         cancelAnimationFrame(zoomPresetAnimRafRef.current);
         zoomPresetAnimRafRef.current = null;
       }
+      const saved = saveCameraZoom(rawValue);
       setIsScrubbingZoom(true);
-      applyZoomImmediate(rawValue, {
+      applyZoomImmediate(saved, {
         allowMultiLensSwitch: false,
         resetDetector: false,
       });
@@ -2592,7 +2811,8 @@ export function ContinuousScanner({
 
   const handleZoomSliderCommit = useCallback(() => {
     setIsScrubbingZoom(false);
-    applyZoomImmediate(zoomLevelRef.current, {
+    const saved = saveCameraZoom(zoomLevelRef.current);
+    applyZoomImmediate(saved, {
       allowMultiLensSwitch: true,
       resetDetector: true,
     });
@@ -2603,8 +2823,9 @@ export function ContinuousScanner({
     setLiveImageQuality(0);
     liveImageQualityRef.current = 0;
     setLiveOcrConfidence(0);
-    setZoomLevel(1.0);
-    zoomLevelRef.current = 1.0;
+    const rememberedZoom = clampCameraZoom(zoomLevelRef.current);
+    setZoomLevel(rememberedZoom);
+    zoomLevelRef.current = rememberedZoom;
     setDigitalZoomScale(1.0);
     digitalZoomScaleRef.current = 1.0;
     hardwareZoomFailedRef.current = false;
@@ -2633,6 +2854,17 @@ export function ContinuousScanner({
     e.target.value = '';
     if (!file) return;
 
+    apiBackoffUntilRef.current = 0;
+    autoPickHoldUntilRef.current = 0;
+    consecutiveApiFailuresRef.current = 0;
+    lastAttemptedOcrFingerprintRef.current = '';
+    lastAttemptedQuestionRef.current = '';
+    lastAttemptedOptionsRef.current = [];
+    lastAttemptedRawOcrRef.current = '';
+    lastAnsweredRawOcrRef.current = '';
+    lastSolvedAtMsRef.current = 0;
+    lastAnsweredSignatureRef.current = null;
+    lastAttemptedSignatureRef.current = null;
     analyzeAbortRef.current?.abort();
     activeRequestSeqRef.current += 1;
     isAnalyzingRef.current = false;
@@ -2640,7 +2872,7 @@ export function ContinuousScanner({
 
     onStatusChange('capturing-frame', 'Preparing uploaded practice image...');
     try {
-      const uploadVisionMaxDim = Math.min(settings.imageMaxDimension, 1280);
+      const uploadVisionMaxDim = Math.min(settings.imageMaxDimension, 1024);
       let visionCapture = await captureImageBlobForVision(file, uploadVisionMaxDim);
       if (!mountedRef.current) return;
       let parsed: ParsedMcqQuestion | null = null;
@@ -3094,19 +3326,11 @@ export function ContinuousScanner({
             type="button"
             onClick={handleStopOrStartCamera}
             disabled={cameraState === 'starting'}
-            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#171717] text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-[#16A34A]/30 bg-[#16A34A]/10 text-[#16A34A] text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+            title="Camera runs continuously non-stop"
           >
-            {isLive ? (
-              <>
-                <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                <span>Stop</span>
-              </>
-            ) : (
-              <>
-                <Camera className="w-4 h-4" aria-hidden="true" />
-                <span>Start</span>
-              </>
-            )}
+            <Camera className="w-4 h-4" aria-hidden="true" />
+            <span>Continuous Active</span>
           </button>
         </div>
 

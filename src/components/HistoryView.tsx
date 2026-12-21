@@ -368,6 +368,17 @@ export function HistoryView({
                         <Clock className="w-3 h-3" aria-hidden="true" />
                         {item.processingDurationMs} ms
                       </span>
+                      {item.apiKeyLabel && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className="px-1.5 py-0.5 rounded border border-[#E5E7EB] bg-[#F7F8FA] text-[10px] font-mono font-semibold uppercase tracking-wide text-[#52525B]"
+                            title={item.modelUsed ? `Model: ${item.modelUsed}` : undefined}
+                          >
+                            {item.apiKeyLabel}
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>{dateLabel}</span>
                     </div>
@@ -412,12 +423,21 @@ export function HistoryView({
                         answer={item.answer}
                         ariaLabel="Recorded answer options"
                         variant="history"
+                        showCorrectBadge
+                        uncertainBadge={Boolean(
+                          item.isIncomplete ||
+                            item.ambiguity ||
+                            item.confidence <= 0.55 ||
+                            item.verification?.abstained
+                        )}
                       />
                     )}
-                    <div className="space-y-1">
-                      <p className="text-xs font-medium text-[#52525B]">Explanation</p>
-                      <p className="text-sm text-[#171717] leading-relaxed whitespace-pre-wrap">{item.explanation}</p>
-                    </div>
+                    {item.explanation?.trim() ? (
+                      <div className="space-y-1">
+                        <p className="text-xs font-medium text-[#52525B]">Explanation</p>
+                        <p className="text-sm text-[#171717] leading-relaxed whitespace-pre-wrap">{item.explanation}</p>
+                      </div>
+                    ) : null}
                     {item.recognizedText && item.recognizedText.trim() !== item.question.trim() && (
                       <div className="space-y-1">
                         <p className="text-[11px] font-medium text-[#737373]">Raw OCR Text</p>

@@ -230,3 +230,42 @@ test('SceneChangeDetector triggers auto-pick on screen-only quiz change and tole
   assert.equal(picked.action, 'auto-pick');
   assert.equal(picked.reason, 'question-changed');
 });
+
+test('shouldAutoTriggerScan fires strictly once per question and blocks wait-motion, hold, and same OCR fingerprint', async () => {
+  const { shouldAutoTriggerScan } = await import('./sceneChangeDetector');
+
+  assert.equal(shouldAutoTriggerScan({ evalAction: 'wait-motion' }), false);
+  assert.equal(shouldAutoTriggerScan({ evalAction: 'hold' }), false);
+  assert.equal(shouldAutoTriggerScan({ evalAction: 'skip-blank' }), false);
+
+  // Fires once when scene transitions cleanly to auto-pick
+  assert.equal(
+    shouldAutoTriggerScan({
+      evalAction: 'auto-pick',
+      currentOcrFingerprint: 'q1-fp',
+      lastAttemptedOcrFingerprint: '',
+    }),
+    true
+  );
+
+  // Stays locked when OCR fingerprint matches previous attempt on same question
+  assert.equal(
+    shouldAutoTriggerScan({
+      evalAction: 'auto-pick',
+      currentOcrFingerprint: 'q1-fp',
+      lastAttemptedOcrFingerprint: 'q1-fp',
+    }),
+    false
+  );
+
+  // Unlocks automatically when user moves to next question
+  assert.equal(
+    shouldAutoTriggerScan({
+      evalAction: 'auto-pick',
+      currentOcrFingerprint: 'q2-fp',
+      lastAttemptedOcrFingerprint: 'q1-fp',
+    }),
+    true
+  );
+});
+

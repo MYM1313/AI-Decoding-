@@ -1,5 +1,9 @@
 import type { AnalyzeResponse } from '../../types/study';
 import { computeContentFingerprint } from '../../utils/mcqParser';
+import {
+  inspectDecodedImageDimensions,
+  validatePracticeTextSubmission,
+} from '../../utils/questionValidation';
 import { devLog, devWarn } from '../../utils/devLogger';
 
 export interface AnalyzePayload {
@@ -21,7 +25,14 @@ export interface AnalyzeClientResult {
 
 export type PracticeApiErrorCode =
   | 'NETWORK_ERROR'
+  | 'RATE_LIMITED'
   | 'QUOTA_EXCEEDED'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'MODEL_UNAVAILABLE'
+  | 'UNSUPPORTED_IMAGE'
+  | 'AUTH_ERROR'
+  | 'PERMISSION_DENIED'
+  | 'BAD_REQUEST'
   | 'TIMEOUT'
   | 'INVALID_RESPONSE'
   | 'API_ERROR';
@@ -30,18 +41,25 @@ export class PracticeApiError extends Error {
   readonly code: PracticeApiErrorCode;
   readonly status?: number;
   readonly retryAfterMs?: number;
+  readonly apiKeyId?: string;
+  readonly apiKeyLabel?: string;
+  readonly modelUsed?: string;
 
   constructor(
     message: string,
     code: PracticeApiErrorCode,
     status?: number,
-    retryAfterMs?: number
+    retryAfterMs?: number,
+    meta?: { apiKeyId?: string; apiKeyLabel?: string; modelUsed?: string }
   ) {
     super(message);
     this.name = 'PracticeApiError';
     this.code = code;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.apiKeyId = meta?.apiKeyId;
+    this.apiKeyLabel = meta?.apiKeyLabel;
+    this.modelUsed = meta?.modelUsed;
   }
 }
 
@@ -167,10 +185,119 @@ function awaitEntryWithCallerSignal(
   });
 }
 
+export interface NaraRouterKeyStatus {
+  id: string;
+  label: string;
+  shortLabel: string;
+  envVar: string;
+  maskedKey: string;
+  configured: boolean;
+  status: 'active' | 'standby' | 'quota_exhausted' | 'auth_failed' | 'unconfigured';
+  requests: number;
+  successes: number;
+  failures: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  usageReportedCount: number;
+  providerQuotaRemaining: number | null;
+  providerQuotaLimit: number | null;
+  providerQuotaResetAt: string | null;
+  exhaustedAt: string | null;
+  exhaustedReason: string | null;
+  lastUsedAt: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+}
+
+export interface NaraRouterRecentError {
+  timestamp: string;
+  code: string;
+  status: number | null;
+  apiKeyId: string | null;
+  apiKeyLabel: string | null;
+  model: string | null;
+  message: string;
+}
+
+export interface NaraRouterStatusResponse {
+  provider: 'nararouter';
+  connectionStatus: 'connected' | 'unconfigured' | 'degraded' | 'quota_exhausted' | 'error';
+  configValid: boolean;
+  baseUrl: string;
+  models: {
+    primary: string;
+    vision: string;
+    fallback: string | null;
+  };
+  timeoutMs: number;
+  rateLimit: {
+    requestsInWindow: number;
+    maxRequestsPerMinute: number;
+    remainingInWindow: number;
+    queueDepth: number;
+    maxQueueSize: number;
+    nextSlotAvailableInMs: number;
+    totalAllowed: number;
+    totalQueued: number;
+    totalRejected: number;
+  };
+  deduplication: {
+    executions: number;
+    cacheHits: number;
+    coalescedHits: number;
+    inFlightCount: number;
+    completedCount: number;
+  };
+  credentials: {
+    configuredCount: number;
+    activeKeyId: string | null;
+    activeKeyLabel: string | null;
+    allKeysExhausted: boolean;
+    keys: NaraRouterKeyStatus[];
+  };
+  usage: {
+    totalRequests: number;
+    totalSuccesses: number;
+    totalPromptTokens: number;
+    totalCompletionTokens: number;
+    totalTokens: number;
+    usageAvailableFromProvider: boolean;
+    providerQuota: {
+      remaining: number | null;
+      limit: number | null;
+      resetAt: string | null;
+    };
+  };
+  lastSuccess: {
+    timestamp: string;
+    apiKeyId: string | null;
+    apiKeyLabel: string | null;
+    model: string | null;
+  } | null;
+  lastError: NaraRouterRecentError | null;
+  recentErrors: NaraRouterRecentError[];
+  serverScopeNote: string;
+}
+
+export interface NaraRouterGatewayTestResponse {
+  reachable: boolean;
+  status: number | null;
+  latencyMs: number;
+  modelCount?: number;
+  message: string;
+  checkedAt?: string;
+}
+
 export async function checkApiHealth(): Promise<{
   ok: boolean;
   aiConfigured: boolean;
   model: string;
+  provider?: string;
+  fallbackModel?: string | null;
+  activeKeyLabel?: string | null;
+  rpmUsed?: number;
+  rpmLimit?: number;
 }> {
   try {
     const res = await fetch('/api/health', { cache: 'no-store' });
@@ -179,17 +306,65 @@ export async function checkApiHealth(): Promise<{
     }
     const data = (await res.json()) as {
       ok?: boolean;
+      provider?: string;
       aiConfigured?: boolean;
       model?: string;
+      fallbackModel?: string | null;
+      activeKeyLabel?: string | null;
+      rpmUsed?: number;
+      rpmLimit?: number;
     };
     return {
       ok: Boolean(data.ok),
+      provider: typeof data.provider === 'string' ? data.provider : 'nararouter',
       aiConfigured: Boolean(data.aiConfigured),
       model: typeof data.model === 'string' ? data.model : 'unknown',
+      fallbackModel: typeof data.fallbackModel === 'string' ? data.fallbackModel : null,
+      activeKeyLabel: typeof data.activeKeyLabel === 'string' ? data.activeKeyLabel : null,
+      rpmUsed: typeof data.rpmUsed === 'number' ? data.rpmUsed : undefined,
+      rpmLimit: typeof data.rpmLimit === 'number' ? data.rpmLimit : undefined,
     };
   } catch {
     return { ok: false, aiConfigured: false, model: 'offline' };
   }
+}
+
+export async function fetchNaraRouterStatus(): Promise<NaraRouterStatusResponse> {
+  const res = await fetch('/api/nararouter/status', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`Failed to load NaraRouter status (HTTP ${res.status}).`);
+  }
+  return (await res.json()) as NaraRouterStatusResponse;
+}
+
+export async function testNaraRouterConnection(): Promise<NaraRouterGatewayTestResponse> {
+  const res = await fetch('/api/nararouter/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  const data = (await res.json().catch(() => null)) as NaraRouterGatewayTestResponse | null;
+  if (!data || typeof data.reachable !== 'boolean') {
+    throw new Error(`Gateway test returned an invalid response (HTTP ${res.status}).`);
+  }
+  return data;
+}
+
+export async function resetNaraRouterQuota(keyId?: string): Promise<NaraRouterStatusResponse> {
+  const res = await fetch('/api/nararouter/reset-quota', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(keyId ? { keyId } : {}),
+  });
+  const data = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    error?: string;
+    status?: NaraRouterStatusResponse;
+  } | null;
+  if (!res.ok || !data?.status) {
+    throw new Error(data?.error || `Failed to reset credential status (HTTP ${res.status}).`);
+  }
+  return data.status;
 }
 
 export async function analyzePracticeQuestionRequest(
@@ -200,8 +375,31 @@ export async function analyzePracticeQuestionRequest(
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  if (!payload.imageBase64) {
+    const textValidation = validatePracticeTextSubmission({
+      question: payload.question,
+      options: payload.options,
+      recognizedText: payload.recognizedText,
+    });
+    if (!textValidation.valid) {
+      throw new PracticeApiError(textValidation.reason, 'BAD_REQUEST', 400);
+    }
+  } else {
+    const imgCheck = inspectDecodedImageDimensions(
+      payload.imageBase64,
+      payload.mimeType ?? 'image/jpeg'
+    );
+    if (!imgCheck.valid) {
+      throw new PracticeApiError(
+        imgCheck.reason || 'Invalid or blank image.',
+        'BAD_REQUEST',
+        400
+      );
+    }
+  }
+
   const canonicalTextFingerprint =
-    payload.question && payload.question.trim().length >= 6
+    payload.question && payload.question.trim().length >= 4
       ? computeContentFingerprint(payload.question, payload.options ?? [])
       : (payload.questionFingerprint ?? '');
 
@@ -223,7 +421,7 @@ export async function analyzePracticeQuestionRequest(
   const sleep = options.sleepImpl ?? defaultSleep;
   const rand = options.jitterRandom ?? Math.random;
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_CLIENT_TIMEOUT_MS);
-  const maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 2));
+  const maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 1));
   const baseBackoffMs = Math.max(0, options.baseBackoffMs ?? 350);
 
   const run = async (): Promise<AnalyzeClientResult> => {
@@ -324,79 +522,179 @@ export async function analyzePracticeQuestionRequest(
           }
         }
 
+        const headerApiKeyId = response.headers.get('X-Api-Key-Id') || undefined;
+        const headerApiKeyLabel = response.headers.get('X-Api-Key-Label') || undefined;
+        const headerModelUsed = response.headers.get('X-Model-Used') || undefined;
+        const errorMeta = {
+          apiKeyId:
+            typeof body?.apiKeyId === 'string' && body.apiKeyId ? body.apiKeyId : headerApiKeyId,
+          apiKeyLabel:
+            typeof body?.apiKeyLabel === 'string' && body.apiKeyLabel
+              ? body.apiKeyLabel
+              : headerApiKeyLabel,
+          modelUsed:
+            typeof body?.modelUsed === 'string' && body.modelUsed
+              ? body.modelUsed
+              : headerModelUsed,
+        };
+
         const elapsedMs = Math.round(performance.now() - start);
 
         if (!response.ok) {
           const backendCode = body?.code;
+          const logWarn = (code: string, message: string, timeoutLocation: TimeoutLocation = 'none') => {
+            if (shouldLogClientWarn(options.fetchImpl)) {
+              console.warn('[practiceClient] analyze_error', {
+                code,
+                status: response.status,
+                attempt,
+                durationMs: elapsedMs,
+                timeoutLocation,
+                apiKeyLabel: errorMeta.apiKeyLabel ?? null,
+                model: errorMeta.modelUsed ?? null,
+                detail: message.slice(0, 180),
+              });
+            }
+          };
 
-          if (
-            response.status === 504 ||
-            backendCode === 'TIMEOUT'
-          ) {
+          if (response.status === 504 || backendCode === 'TIMEOUT') {
             const timeoutErr = new PracticeApiError(
               body?.error || 'Analysis request timed out. Please retry.',
               'TIMEOUT',
               response.status,
-              retryAfterMs
+              retryAfterMs,
+              errorMeta
             );
-            if (shouldLogClientWarn(options.fetchImpl)) {
-              console.warn('[practiceClient] analyze_error', {
-                code: timeoutErr.code,
-                status: response.status,
-                attempt,
-                durationMs: elapsedMs,
-                timeoutLocation: 'backend_or_provider_timeout' satisfies TimeoutLocation,
-                detail: timeoutErr.message,
-              });
-            }
+            logWarn(timeoutErr.code, timeoutErr.message, 'backend_or_provider_timeout');
             throw timeoutErr;
           }
 
-          if (
-            response.status === 429 ||
-            backendCode === 'RESOURCE_EXHAUSTED' ||
-            backendCode === 'RATE_LIMITED'
-          ) {
+          if (backendCode === 'QUOTA_EXCEEDED' || backendCode === 'RESOURCE_EXHAUSTED') {
             const quotaErr = new PracticeApiError(
-              body?.error || 'AI usage quota or rate limit exceeded. Wait briefly before retrying.',
+              body?.error || 'NaraRouter token quota is exhausted across configured API keys.',
               'QUOTA_EXCEEDED',
               response.status,
-              retryAfterMs
+              retryAfterMs,
+              errorMeta
             );
-            if (shouldLogClientWarn(options.fetchImpl)) {
-              console.warn('[practiceClient] analyze_error', {
-                code: quotaErr.code,
-                status: response.status,
-                attempt,
-                durationMs: elapsedMs,
-                timeoutLocation: 'none' satisfies TimeoutLocation,
-                detail: quotaErr.message,
-              });
-            }
+            logWarn(quotaErr.code, quotaErr.message);
             throw quotaErr;
+          }
+
+          if (response.status === 429 || backendCode === 'RATE_LIMITED') {
+            const rateErr = new PracticeApiError(
+              body?.error || 'Rate limit reached (max 30 requests per minute). Wait briefly before retrying.',
+              'RATE_LIMITED',
+              response.status,
+              retryAfterMs ?? 5000,
+              errorMeta
+            );
+            logWarn(rateErr.code, rateErr.message);
+            throw rateErr;
+          }
+
+          if (backendCode === 'MODEL_UNAVAILABLE') {
+            const modelErr = new PracticeApiError(
+              body?.error || 'Configured NaraRouter model is currently unavailable.',
+              'MODEL_UNAVAILABLE',
+              response.status,
+              retryAfterMs,
+              errorMeta
+            );
+            logWarn(modelErr.code, modelErr.message);
+            throw modelErr;
+          }
+
+          if (
+            response.status === 503 ||
+            backendCode === 'PROVIDER_UNAVAILABLE' ||
+            backendCode === 'SAFETY_SCREENING_UNAVAILABLE' ||
+            backendCode === 'SERVICE_UNAVAILABLE'
+          ) {
+            const unavailableErr = new PracticeApiError(
+              body?.error ||
+                'NaraRouter provider service is temporarily unavailable (HTTP 503). Please retry shortly.',
+              'PROVIDER_UNAVAILABLE',
+              response.status,
+              retryAfterMs ?? 15_000,
+              errorMeta
+            );
+            logWarn(backendCode || unavailableErr.code, unavailableErr.message);
+            throw unavailableErr;
+          }
+
+          if (backendCode === 'UNSUPPORTED_IMAGE' || backendCode === 'IMAGE_TOO_LARGE') {
+            const imgErr = new PracticeApiError(
+              body?.error || 'Unsupported or oversized image input.',
+              'UNSUPPORTED_IMAGE',
+              response.status,
+              retryAfterMs,
+              errorMeta
+            );
+            logWarn(backendCode, imgErr.message);
+            throw imgErr;
+          }
+
+          if (response.status === 401 || backendCode === 'UNAUTHORIZED') {
+            const authErr = new PracticeApiError(
+              body?.error || 'NaraRouter authentication failed (HTTP 401). Check server API keys.',
+              'AUTH_ERROR',
+              response.status,
+              retryAfterMs,
+              errorMeta
+            );
+            logWarn(backendCode || authErr.code, authErr.message);
+            throw authErr;
+          }
+
+          if (response.status === 403 || backendCode === 'PERMISSION_DENIED') {
+            const permErr = new PracticeApiError(
+              body?.error || 'NaraRouter denied access to this model or credential (HTTP 403).',
+              'PERMISSION_DENIED',
+              response.status,
+              retryAfterMs,
+              errorMeta
+            );
+            logWarn(backendCode || permErr.code, permErr.message);
+            throw permErr;
+          }
+
+          if (response.status === 400 || backendCode === 'BAD_REQUEST') {
+            const badErr = new PracticeApiError(
+              body?.error || 'Invalid practice analysis request (HTTP 400).',
+              'BAD_REQUEST',
+              response.status,
+              retryAfterMs,
+              errorMeta
+            );
+            logWarn(backendCode || badErr.code, badErr.message);
+            throw badErr;
+          }
+
+          if (backendCode === 'NETWORK_ERROR') {
+            const netErr = new PracticeApiError(
+              body?.error || 'Network failure connecting to NaraRouter.',
+              'NETWORK_ERROR',
+              response.status,
+              retryAfterMs,
+              errorMeta
+            );
+            logWarn(backendCode, netErr.message);
+            throw netErr;
           }
 
           const apiErr = new PracticeApiError(
             body?.error || `Analysis failed with HTTP ${response.status}.`,
             'API_ERROR',
             response.status,
-            retryAfterMs
+            retryAfterMs,
+            errorMeta
           );
-          if (shouldLogClientWarn(options.fetchImpl)) {
-            console.warn('[practiceClient] analyze_error', {
-              code: backendCode || apiErr.code,
-              status: response.status,
-              attempt,
-              durationMs: elapsedMs,
-              timeoutLocation: 'none' satisfies TimeoutLocation,
-              detail: apiErr.message.slice(0, 180),
-            });
-          }
+          logWarn(backendCode || apiErr.code, apiErr.message);
 
-          // Only retry non-backend-handled transient gateway errors (502/503 without a backend error code).
-          // Auth failures (401/403), invalid requests (400/404/422), 429, 504, and backend-handled AI_UPSTREAM_ERROR are NOT retried here.
-          const isTransientGatewayHiccup =
-            (response.status === 502 || response.status === 503) && !backendCode;
+          // Only retry raw non-JSON gateway 502 hiccups without a backend error code.
+          // Never retry 400, 401, 403, 429, 503, 504, or structured backend errors.
+          const isTransientGatewayHiccup = response.status === 502 && !backendCode;
 
           if (isTransientGatewayHiccup && attempt < maxAttempts) {
             const expMs = baseBackoffMs * Math.pow(2, attempt - 1);
@@ -435,7 +733,7 @@ export async function analyzePracticeQuestionRequest(
         if (
           hasQuestion &&
           (typeof body.answer !== 'string' ||
-            typeof body.explanation !== 'string' ||
+            (body.explanation !== undefined && typeof body.explanation !== 'string') ||
             typeof body.correctOption !== 'string')
         ) {
           const invalidSchemaErr = new PracticeApiError(
@@ -483,6 +781,32 @@ export async function analyzePracticeQuestionRequest(
             )
           : undefined;
 
+        const resolvedProvider =
+          body.provider === 'nararouter' || body.provider === 'local-fast-path'
+            ? body.provider
+            : undefined;
+        const resolvedApiKeyId =
+          typeof body.apiKeyId === 'string' && body.apiKeyId.trim()
+            ? body.apiKeyId.trim()
+            : headerApiKeyId;
+        const resolvedApiKeyLabel =
+          typeof body.apiKeyLabel === 'string' && body.apiKeyLabel.trim()
+            ? body.apiKeyLabel.trim()
+            : headerApiKeyLabel;
+        const resolvedModelUsed =
+          typeof body.modelUsed === 'string' && body.modelUsed.trim()
+            ? body.modelUsed.trim()
+            : headerModelUsed;
+        const rawUsage = body.usage;
+        const resolvedUsage =
+          rawUsage &&
+          typeof rawUsage === 'object' &&
+          typeof rawUsage.promptTokens === 'number' &&
+          typeof rawUsage.completionTokens === 'number' &&
+          typeof rawUsage.totalTokens === 'number'
+            ? rawUsage
+            : undefined;
+
         const data: AnalyzeResponse = {
           hasQuestion,
           question: cleanQuestion,
@@ -498,6 +822,11 @@ export async function analyzePracticeQuestionRequest(
           isIncomplete: Boolean(body.isIncomplete),
           ...(body.verification ? { verification: body.verification } : {}),
           ...(rawItems && rawItems.length >= 2 ? { items: rawItems } : {}),
+          ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+          ...(resolvedApiKeyId ? { apiKeyId: resolvedApiKeyId } : {}),
+          ...(resolvedApiKeyLabel ? { apiKeyLabel: resolvedApiKeyLabel } : {}),
+          ...(resolvedModelUsed ? { modelUsed: resolvedModelUsed } : {}),
+          ...(resolvedUsage ? { usage: resolvedUsage } : {}),
         };
 
         const fingerprint = data.hasQuestion
@@ -509,6 +838,8 @@ export async function analyzePracticeQuestionRequest(
           hasQuestion: data.hasQuestion,
           confidence: data.confidence,
           isIncomplete: data.isIncomplete,
+          apiKeyLabel: data.apiKeyLabel ?? null,
+          modelUsed: data.modelUsed ?? null,
         });
 
         return {

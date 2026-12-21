@@ -53,34 +53,48 @@ test('arrangeOptionsForLayout preserves association between labels and text verb
   );
 });
 
-test('unlabeled practice material defaults automatically to Layout 1 (vertical-pairs) and adds no synthetic labels', () => {
+test('unlabeled practice material preserves reading order with horizontal-pairs default and adds no synthetic labels', () => {
   const unlabeled = ['Oxygen', 'Nitrogen', 'Argon', 'Neon'];
   assert.equal(hasExplicitOptionLabels(unlabeled), false);
   assert.equal(extractSuppliedOptionLabel('Nitrogen'), null);
 
-  // Even if preferredLayout is horizontal-pairs, unlabeled options default to vertical-pairs (Layout 1)
   assert.equal(
     resolveEffectiveOptionLayout({
       options: unlabeled,
       preferredLayout: 'horizontal-pairs',
       cardOverrideLayout: null,
     }),
-    'vertical-pairs'
+    'horizontal-pairs'
   );
 
-  const slots = arrangeOptionsForLayout(unlabeled, 'vertical-pairs');
+  const slots = arrangeOptionsForLayout(unlabeled, 'horizontal-pairs');
   assert.deepEqual(
     slots.map((s) => ({ text: s.rawText, sourceLabel: s.sourceLabel, slot: s.slotId })),
     [
       { text: 'Oxygen', sourceLabel: null, slot: 'r1c1' },
-      { text: 'Nitrogen', sourceLabel: null, slot: 'r2c1' },
-      { text: 'Argon', sourceLabel: null, slot: 'r1c2' },
+      { text: 'Nitrogen', sourceLabel: null, slot: 'r1c2' },
+      { text: 'Argon', sourceLabel: null, slot: 'r2c1' },
       { text: 'Neon', sourceLabel: null, slot: 'r2c2' },
     ]
   );
 });
 
-test('explicitly labeled options respect user preference and per-card toggle between Layout 1 and Layout 2', () => {
+test('stacked layout arranges options in a single vertical column from top to bottom', () => {
+  const options = ['A. Alpha', 'B. Beta', 'C. Gamma', 'D. Delta'];
+  const slots = arrangeOptionsForLayout(options, 'stacked');
+
+  assert.deepEqual(
+    slots.map((s) => ({ text: s.rawText, row: s.row, col: s.col, slot: s.slotId })),
+    [
+      { text: 'A. Alpha', row: 1, col: 1, slot: 'r1c1' },
+      { text: 'B. Beta', row: 2, col: 1, slot: 'r2c1' },
+      { text: 'C. Gamma', row: 3, col: 1, slot: 'r3c1' },
+      { text: 'D. Delta', row: 4, col: 1, slot: 'r4c1' },
+    ]
+  );
+});
+
+test('explicitly labeled options respect user preference and per-card toggle between layouts', () => {
   const labeled = ['(A) -5', '(B) 3/4', '(C) √16', '(D) 2²'];
   assert.equal(hasExplicitOptionLabels(labeled), true);
   assert.equal(
@@ -94,5 +108,13 @@ test('explicitly labeled options respect user preference and per-card toggle bet
       cardOverrideLayout: 'vertical-pairs',
     }),
     'vertical-pairs'
+  );
+  assert.equal(
+    resolveEffectiveOptionLayout({
+      options: labeled,
+      preferredLayout: 'horizontal-pairs',
+      cardOverrideLayout: 'stacked',
+    }),
+    'stacked'
   );
 });

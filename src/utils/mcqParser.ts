@@ -4,7 +4,7 @@ import type {
   OcrSpatialLine,
   ParsedMcqQuestion,
   ParsedQuestionItem,
-} from '../types/study';
+} from '../types/study.ts';
 
 const SUPERSCRIPT_CHAR_MAP: Record<string, string> = {
   '⁰': '0',
@@ -273,8 +273,13 @@ function extractOptionLetter(line: string, allowSpaceOnly = false): string | nul
 
 function extractOptionNumber(line: string): number | null {
   const m = line.match(NUMBER_OPTION_START_RE);
-  if (!m) return null;
-  return Number(m[1]);
+  if (m) return Number(m[1]);
+  const romanMatch = line.match(/^[([]?(i{1,3}|iv|v|vi)[).:\]]\s+/i);
+  if (romanMatch) {
+    const ROMAN_MAP: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6 };
+    return ROMAN_MAP[romanMatch[1].toLowerCase()] ?? null;
+  }
+  return null;
 }
 
 function shouldAllowSpaceOnlyMcqLabels(options: string[]): boolean {

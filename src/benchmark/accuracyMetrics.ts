@@ -6,7 +6,7 @@ import {
   areDistinctPracticeQuestions,
   parseMcqFromOcr,
 } from '../utils/mcqParser';
-import { parseNvidiaAnalyzeResponse } from '../../server/nvidiaService';
+import { parseNaraRouterAnalyzeResponse } from '../../server/naraRouterService';
 
 export interface AccuracyBenchmarkReport {
   extractionTotal: number;
@@ -119,7 +119,7 @@ export function runAccuracyBenchmark(): AccuracyBenchmarkReport {
   let falseConfidenceCount = 0;
 
   for (const sc of SOLVER_VERIFICATION_CASES) {
-    const res = parseNvidiaAnalyzeResponse(
+    const res = parseNaraRouterAnalyzeResponse(
       sc.simulatedCompletion,
       sc.payload,
       sc.hasImage

@@ -1,0 +1,320 @@
+import type { ParsedMcqQuestion } from '../../types/study';
+import { computeSceneDelta, type FrameThumbSignature } from './sceneChangeDetector';
+
+export interface CompletedQuestionSnapshot {
+  fingerprint: string;
+  question: string;
+  options: string[];
+}
+
+export interface AutoPickDedupeInput {
+  triggerSource: 'auto-pick' | 'manual' | 'upload';
+  parsed: ParsedMcqQuestion | null;
+  captureSignature?: FrameThumbSignature | null;
+  lastAnsweredSignature?: FrameThumbSignature | null;
+  lastAttemptedSignature?: FrameThumbSignature | null;
+  lastAnsweredQuestion?: string;
+  lastAnsweredOptions?: string[];
+  lastAnsweredRawOcr?: string;
+  lastAttemptedRawOcr?: string;
+  lastSolvedAtMs?: number;
+  lastAttemptedAtMs?: number;
+  nowMs?: number;
+  changeSensitivity?: number;
+  completedEntries?: ReadonlyArray<CompletedQuestionSnapshot>;
+}
+
+export interface AutoPickDedupeDecision {
+  skip: boolean;
+  reason?:
+    | 'partial-ocr-match'
+    | 'completed-partial-match'
+    | 'visual-delta-too-small'
+    | 'post-solve-visual-hold'
+    | 'attempt-visual-delta-too-small'
+    | 'post-attempt-visual-hold';
+  sceneDelta?: number;
+}
+
+export interface AutoPickRateGuardInput {
+  triggerSource: 'auto-pick' | 'manual' | 'upload';
+  nowMs: number;
+  apiBackoffUntilMs: number;
+  lastAttemptAtMs: number;
+  cooldownMs: number;
+  recentAutoTimestamps: ReadonlyArray<number>;
+  maxAutoPerMinute?: number;
+}
+
+export interface AutoPickRateGuardDecision {
+  allowed: boolean;
+  reason?: 'api-backoff' | 'cooldown' | 'auto-rpm-cap';
+  waitMs: number;
+  prunedTimestamps: number[];
+}
+
+export function computeAutoPickBackoffMs(
+  errorCode: string,
+  retryAfterMs?: number,
+  consecutiveFailures = 1
+): number {
+  const streak = Math.max(1, Math.min(4, Math.floor(consecutiveFailures)));
+  const safeRetryAfter =
+    typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? retryAfterMs
+      : 0;
+
+  let baseMs = 5_000;
+  if (errorCode === 'QUOTA_EXCEEDED') {
+    baseMs = 30_000;
+  } else if (errorCode === 'PROVIDER_UNAVAILABLE') {
+    baseMs = 15_000;
+  } else if (errorCode === 'RATE_LIMITED') {
+    baseMs = 12_000;
+  } else if (errorCode === 'AUTH_ERROR' || errorCode === 'PERMISSION_DENIED') {
+    baseMs = 30_000;
+  } else if (errorCode === 'TIMEOUT' || errorCode === 'NETWORK_ERROR') {
+    baseMs = 8_000;
+  } else if (errorCode === 'UNREADABLE') {
+    return Math.min(15_000, 4_500 * Math.min(3, streak));
+  }
+
+  const scaled = Math.max(safeRetryAfter, baseMs) * Math.min(3, streak);
+  return Math.min(60_000, Math.max(4_500, scaled));
+}
+
+export function canRunAutoPickAttempt(input: AutoPickRateGuardInput): AutoPickRateGuardDecision {
+  const windowMs = 60_000;
+  const prunedTimestamps = input.recentAutoTimestamps.filter(
+    (ts) => Number.isFinite(ts) && ts > input.nowMs - windowMs && ts <= input.nowMs
+  );
+
+  if (input.triggerSource !== 'auto-pick') {
+    return { allowed: true, waitMs: 0, prunedTimestamps };
+  }
+
+  if (input.apiBackoffUntilMs > input.nowMs) {
+    return {
+      allowed: false,
+      reason: 'api-backoff',
+      waitMs: input.apiBackoffUntilMs - input.nowMs,
+      prunedTimestamps,
+    };
+  }
+
+  const effectiveCooldownMs = Math.max(3_500, input.cooldownMs || 0);
+  if (input.lastAttemptAtMs > 0 && input.nowMs - input.lastAttemptAtMs < effectiveCooldownMs) {
+    return {
+      allowed: false,
+      reason: 'cooldown',
+      waitMs: effectiveCooldownMs - (input.nowMs - input.lastAttemptAtMs),
+      prunedTimestamps,
+    };
+  }
+
+  const maxAutoPerMinute = Math.max(4, Math.min(15, input.maxAutoPerMinute ?? 10));
+  if (prunedTimestamps.length >= maxAutoPerMinute) {
+    const oldest = prunedTimestamps[0] ?? input.nowMs;
+    return {
+      allowed: false,
+      reason: 'auto-rpm-cap',
+      waitMs: Math.max(1_000, oldest + windowMs - input.nowMs),
+      prunedTimestamps,
+    };
+  }
+
+  return { allowed: true, waitMs: 0, prunedTimestamps };
+}
+
+const NEGATION_WORD_RE = /\b(?:not|never|except|false|incorrect|least|without)\b/gi;
+const NUMERIC_TOKEN_RE = /(?:^|[^\w.])(-?\d+(?:\.\d+)?)(?=$|[^\w.])/g;
+
+function extractNormalizedWordsAndNumbers(text: string): {
+  words: string[];
+  numbers: string[];
+  negations: string[];
+} {
+  const lower = text.toLowerCase();
+  const negations = Array.from(lower.matchAll(NEGATION_WORD_RE))
+    .map((m) => m[0].toLowerCase())
+    .sort();
+  const numbers = Array.from(lower.matchAll(NUMERIC_TOKEN_RE))
+    .map((m) => m[1])
+    .sort();
+  const words = lower
+    .replace(/[^a-z0-9.+-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 || /^\d+$/.test(w));
+
+  return { words, numbers, negations };
+}
+
+function hasIncompatibleNumbersOrNegation(
+  a: ReturnType<typeof extractNormalizedWordsAndNumbers>,
+  b: ReturnType<typeof extractNormalizedWordsAndNumbers>
+): boolean {
+  if (a.negations.join('|') !== b.negations.join('|')) {
+    return true;
+  }
+  // If both texts contain explicit numbers and they differ (e.g. 2x+4=10 vs 2x+4=12), treat as distinct.
+  if (a.numbers.length > 0 && b.numbers.length > 0) {
+    const aSet = new Set(a.numbers);
+    const bSet = new Set(b.numbers);
+    const sameCount = a.numbers.every((n) => bSet.has(n)) && b.numbers.every((n) => aSet.has(n));
+    if (!sameCount) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSimilarPartialOcrText(
+  candidateText: string,
+  referenceText: string,
+  minOverlapRatio = 0.58
+): boolean {
+  const cleanCandidate = candidateText.trim();
+  const cleanRef = referenceText.trim();
+  if (!cleanCandidate || !cleanRef) return false;
+
+  const cand = extractNormalizedWordsAndNumbers(cleanCandidate);
+  const ref = extractNormalizedWordsAndNumbers(cleanRef);
+
+  if (cand.words.length < 3 || ref.words.length < 3) {
+    return false;
+  }
+  if (hasIncompatibleNumbersOrNegation(cand, ref)) {
+    return false;
+  }
+
+  const candSet = new Set(cand.words);
+  const refSet = new Set(ref.words);
+  let sharedCount = 0;
+  for (const w of candSet) {
+    if (refSet.has(w)) {
+      sharedCount += 1;
+    }
+  }
+
+  const minUnique = Math.min(candSet.size, refSet.size);
+  if (minUnique === 0) return false;
+
+  const shorterCoverage = sharedCount / minUnique;
+  const maxUnique = Math.max(candSet.size, refSet.size);
+  const balancedOverlap = sharedCount / maxUnique;
+
+  return (
+    (sharedCount >= 4 && shorterCoverage >= minOverlapRatio) ||
+    balancedOverlap >= minOverlapRatio
+  );
+}
+
+/**
+ * Prevents live camera auto-picking from repeatedly hitting the AI API for the same
+ * visible question — even when OCR fails to validate a full MCQ or returns noisy partial text.
+ * Manual "Scan Frame" and file uploads bypass this lock intentionally.
+ */
+export function shouldSkipAutoPickDuplicate(
+  input: AutoPickDedupeInput
+): AutoPickDedupeDecision {
+  if (input.triggerSource !== 'auto-pick') {
+    return { skip: false };
+  }
+
+  const candidateText = input.parsed
+    ? [input.parsed.question, ...(input.parsed.options ?? []), input.parsed.rawText]
+        .filter(Boolean)
+        .join(' ')
+    : '';
+
+  const lastAnsweredCombined = [
+    input.lastAnsweredQuestion ?? '',
+    ...(input.lastAnsweredOptions ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (candidateText) {
+    if (
+      lastAnsweredCombined &&
+      isSimilarPartialOcrText(candidateText, lastAnsweredCombined, 0.58)
+    ) {
+      return { skip: true, reason: 'partial-ocr-match' };
+    }
+    if (
+      input.lastAnsweredRawOcr &&
+      isSimilarPartialOcrText(candidateText, input.lastAnsweredRawOcr, 0.58)
+    ) {
+      return { skip: true, reason: 'partial-ocr-match' };
+    }
+    if (
+      input.lastAttemptedRawOcr &&
+      isSimilarPartialOcrText(candidateText, input.lastAttemptedRawOcr, 0.68)
+    ) {
+      return { skip: true, reason: 'partial-ocr-match' };
+    }
+    if (input.completedEntries && input.completedEntries.length > 0) {
+      for (const entry of input.completedEntries) {
+        const entryText = [entry.question, ...(entry.options ?? [])].filter(Boolean).join(' ');
+        if (entryText && isSimilarPartialOcrText(candidateText, entryText, 0.72)) {
+          return { skip: true, reason: 'completed-partial-match' };
+        }
+      }
+    }
+  }
+
+  if ((!input.parsed || !input.parsed.isValidPracticeQuestion) && input.captureSignature) {
+    const sensitivity = Math.max(0.03, input.changeSensitivity ?? 0.06);
+    const minDistinctVisualDelta = Math.max(0.14, sensitivity * 2.2);
+    const nowMs = input.nowMs ?? Date.now();
+
+    if (input.lastAnsweredSignature) {
+      const delta = computeSceneDelta(input.lastAnsweredSignature, input.captureSignature);
+      if (delta < minDistinctVisualDelta) {
+        return {
+          skip: true,
+          reason: 'visual-delta-too-small',
+          sceneDelta: delta,
+        };
+      }
+
+      const elapsedSinceSolve =
+        typeof input.lastSolvedAtMs === 'number' && input.lastSolvedAtMs > 0
+          ? nowMs - input.lastSolvedAtMs
+          : Number.POSITIVE_INFINITY;
+      if (elapsedSinceSolve < 8000 && delta < 0.22) {
+        return {
+          skip: true,
+          reason: 'post-solve-visual-hold',
+          sceneDelta: delta,
+        };
+      }
+    }
+
+    if (input.lastAttemptedSignature) {
+      const attemptDelta = computeSceneDelta(input.lastAttemptedSignature, input.captureSignature);
+      if (attemptDelta < minDistinctVisualDelta) {
+        return {
+          skip: true,
+          reason: 'attempt-visual-delta-too-small',
+          sceneDelta: attemptDelta,
+        };
+      }
+
+      const elapsedSinceAttempt =
+        typeof input.lastAttemptedAtMs === 'number' && input.lastAttemptedAtMs > 0
+          ? nowMs - input.lastAttemptedAtMs
+          : Number.POSITIVE_INFINITY;
+      if (elapsedSinceAttempt < 8000 && attemptDelta < 0.22) {
+        return {
+          skip: true,
+          reason: 'post-attempt-visual-hold',
+          sceneDelta: attemptDelta,
+        };
+      }
+    }
+  }
+
+  return { skip: false };
+}

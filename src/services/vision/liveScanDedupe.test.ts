@@ -1,0 +1,196 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  canRunAutoPickAttempt,
+  computeAutoPickBackoffMs,
+  isSimilarPartialOcrText,
+  shouldSkipAutoPickDuplicate,
+} from './liveScanDedupe';
+import { buildSignatureFromGrayscale } from './sceneChangeDetector';
+
+function makeGridSignature(offset: number) {
+  const w = 32;
+  const h = 32;
+  const pixels = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      pixels[y * w + x] = ((x * 7 + y * 13 + offset) % 180) + 30;
+    }
+  }
+  return buildSignatureFromGrayscale(pixels, w, h);
+}
+
+test('isSimilarPartialOcrText matches overlapping partial OCR fragments of same question while separating altered equations or negations', () => {
+  assert.equal(
+    isSimilarPartialOcrText(
+      'Which biological process converts sunlight',
+      '5. Which biological process converts sunlight into chemical energy?\nA. Respiration\nB. Photosynthesis'
+    ),
+    true
+  );
+
+  assert.equal(
+    isSimilarPartialOcrText(
+      'Find x when 2x + 4 = 12',
+      'Find x when 2x + 4 = 10'
+    ),
+    false
+  );
+
+  assert.equal(
+    isSimilarPartialOcrText(
+      'Which of the following is NOT true about enzymes?',
+      'Which of the following is true about enzymes?'
+    ),
+    false
+  );
+});
+
+test('shouldSkipAutoPickDuplicate blocks duplicate low-OCR / partial live frames while allowing manual triggers and distinct questions', () => {
+  const baseSig = makeGridSignature(0);
+  const slightlyShiftedSig = makeGridSignature(1);
+
+  const partialDuplicate = shouldSkipAutoPickDuplicate({
+    triggerSource: 'auto-pick',
+    parsed: {
+      rawText: 'Which gas is most abundant in Earth atmosphere',
+      normalizedText: 'which gas is most abundant in earth atmosphere',
+      question: 'Which gas is most abundant in Earth atmosphere',
+      options: [],
+      confidence: 0.42,
+      isValidPracticeQuestion: false,
+      isUncertain: true,
+      isIncomplete: true,
+      uncertaintyReasons: [],
+      fingerprint: 'fp-partial',
+    },
+    captureSignature: slightlyShiftedSig,
+    lastAnsweredSignature: baseSig,
+    lastAnsweredQuestion: '2. Which gas is most abundant in Earth atmosphere?',
+    lastAnsweredOptions: ['A. Oxygen', 'B. Carbon dioxide', 'C. Nitrogen', 'D. Argon'],
+    lastAnsweredRawOcr: '2. Which gas is most abundant in Earth atmosphere? A. Oxygen C. Nitrogen',
+  });
+  assert.equal(partialDuplicate.skip, true);
+  assert.equal(partialDuplicate.reason, 'partial-ocr-match');
+
+  // Visual-only check when OCR returned nothing on tiny jitter
+  const visualDuplicate = shouldSkipAutoPickDuplicate({
+    triggerSource: 'auto-pick',
+    parsed: null,
+    captureSignature: slightlyShiftedSig,
+    lastAnsweredSignature: baseSig,
+    lastSolvedAtMs: 10_000,
+    nowMs: 11_500,
+    changeSensitivity: 0.06,
+  });
+  assert.equal(visualDuplicate.skip, true);
+
+  // Even if no solved answer exists yet, a failed prior attempt signature blocks unchanged micro-jitter
+  const failedAttemptJitter = shouldSkipAutoPickDuplicate({
+    triggerSource: 'auto-pick',
+    parsed: null,
+    captureSignature: slightlyShiftedSig,
+    lastAttemptedSignature: baseSig,
+    lastAttemptedAtMs: 10_000,
+    nowMs: 12_000,
+    changeSensitivity: 0.06,
+  });
+  assert.equal(failedAttemptJitter.skip, true);
+  assert.equal(failedAttemptJitter.reason, 'attempt-visual-delta-too-small');
+
+  // Manual scan trigger is never blocked by auto-pick dedupe
+  const manualOverride = shouldSkipAutoPickDuplicate({
+    triggerSource: 'manual',
+    parsed: null,
+    captureSignature: slightlyShiftedSig,
+    lastAnsweredSignature: baseSig,
+    lastAttemptedSignature: baseSig,
+  });
+  assert.equal(manualOverride.skip, false);
+
+  // Genuine new question with valid distinct text proceeds immediately
+  const distinctNewQuestion = shouldSkipAutoPickDuplicate({
+    triggerSource: 'auto-pick',
+    parsed: {
+      rawText: 'What is the boiling point of water at sea level?\nA. 50 C\nB. 100 C',
+      normalizedText: 'what is the boiling point of water at sea level',
+      question: 'What is the boiling point of water at sea level?',
+      options: ['A. 50 C', 'B. 100 C'],
+      confidence: 0.9,
+      isValidPracticeQuestion: true,
+      isUncertain: false,
+      isIncomplete: false,
+      uncertaintyReasons: [],
+      fingerprint: 'fp-boiling-point',
+    },
+    captureSignature: makeGridSignature(90),
+    lastAnsweredSignature: baseSig,
+    lastAnsweredQuestion: '2. Which gas is most abundant in Earth atmosphere?',
+    lastAnsweredOptions: ['A. Oxygen', 'B. Carbon dioxide', 'C. Nitrogen', 'D. Argon'],
+  });
+  assert.equal(distinctNewQuestion.skip, false);
+});
+
+test('computeAutoPickBackoffMs escalates cleanly across failures and caps at 60s', () => {
+  assert.equal(computeAutoPickBackoffMs('RATE_LIMITED', undefined, 1), 12_000);
+  assert.equal(computeAutoPickBackoffMs('RATE_LIMITED', undefined, 2), 24_000);
+  assert.equal(computeAutoPickBackoffMs('PROVIDER_UNAVAILABLE', undefined, 1), 15_000);
+  assert.equal(computeAutoPickBackoffMs('PROVIDER_UNAVAILABLE', undefined, 2), 30_000);
+  assert.equal(computeAutoPickBackoffMs('PROVIDER_UNAVAILABLE', undefined, 4), 45_000);
+  assert.equal(computeAutoPickBackoffMs('RATE_LIMITED', 30_000, 3), 60_000);
+  assert.equal(computeAutoPickBackoffMs('UNREADABLE', undefined, 1), 4_500);
+});
+
+test('canRunAutoPickAttempt allows 5 normal spaced questions while enforcing backoff, cooldown, and rolling 60s RPM cap', () => {
+  const autoTimestamps: number[] = [];
+  let now = 100_000;
+
+  // 5 genuine questions spaced 5 seconds apart -> all 5 allowed cleanly
+  for (let i = 0; i < 5; i++) {
+    const decision = canRunAutoPickAttempt({
+      triggerSource: 'auto-pick',
+      nowMs: now,
+      apiBackoffUntilMs: 0,
+      lastAttemptAtMs: autoTimestamps[autoTimestamps.length - 1] ?? 0,
+      cooldownMs: 2_000,
+      recentAutoTimestamps: autoTimestamps,
+    });
+    assert.equal(decision.allowed, true, `Question ${i + 1} should be allowed`);
+    autoTimestamps.push(now);
+    now += 5_000;
+  }
+
+  // API backoff blocks auto-pick even if cooldown elapsed, but never blocks manual trigger
+  const backoffBlocked = canRunAutoPickAttempt({
+    triggerSource: 'auto-pick',
+    nowMs: now,
+    apiBackoffUntilMs: now + 14_000,
+    lastAttemptAtMs: autoTimestamps[autoTimestamps.length - 1],
+    cooldownMs: 2_000,
+    recentAutoTimestamps: autoTimestamps,
+  });
+  assert.equal(backoffBlocked.allowed, false);
+  assert.equal(backoffBlocked.reason, 'api-backoff');
+
+  const manualDuringBackoff = canRunAutoPickAttempt({
+    triggerSource: 'manual',
+    nowMs: now,
+    apiBackoffUntilMs: now + 14_000,
+    lastAttemptAtMs: autoTimestamps[autoTimestamps.length - 1],
+    cooldownMs: 2_000,
+    recentAutoTimestamps: autoTimestamps,
+  });
+  assert.equal(manualDuringBackoff.allowed, true);
+
+  // Bursting beyond maxAutoPerMinute (10) in one 60s window stops runaway auto-scan loop
+  const capped = canRunAutoPickAttempt({
+    triggerSource: 'auto-pick',
+    nowMs: now,
+    apiBackoffUntilMs: 0,
+    lastAttemptAtMs: now - 4_000,
+    cooldownMs: 2_000,
+    recentAutoTimestamps: Array.from({ length: 10 }, (_, idx) => now - 50_000 + idx * 4_500),
+  });
+  assert.equal(capped.allowed, false);
+  assert.equal(capped.reason, 'auto-rpm-cap');
+});

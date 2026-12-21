@@ -13,19 +13,29 @@ import {
 } from '../src/services/api/practiceClient.ts';
 import {
   analyzePracticeQuestion,
-  mapNvidiaHttpError,
-  NvidiaServiceError,
-  DEFAULT_NVIDIA_BASE_URL,
-  DEFAULT_NVIDIA_MODEL,
-} from './nvidiaService.ts';
+  mapNaraRouterHttpError,
+  NaraRouterServiceError,
+  DEFAULT_NARAROUTER_BASE_URL,
+  DEFAULT_NARAROUTER_MODEL,
+} from './naraRouterService.ts';
+import { NaraRouterKeyPool } from './naraRouterPool.ts';
+import { NaraRouterRateLimiter } from './naraRouterLimiter.ts';
 
 const TEST_CFG = {
-  apiKey: 'nvapi-test-key',
-  baseUrl: DEFAULT_NVIDIA_BASE_URL,
-  model: DEFAULT_NVIDIA_MODEL,
-  visionModel: DEFAULT_NVIDIA_MODEL,
+  baseUrl: DEFAULT_NARAROUTER_BASE_URL,
+  model: DEFAULT_NARAROUTER_MODEL,
+  visionModel: DEFAULT_NARAROUTER_MODEL,
   timeoutMs: 5000,
+  rpmLimit: 30,
 };
+
+function makePool() {
+  return new NaraRouterKeyPool(() => ({ NARAROUTER_API_KEY_1: 'test-key-0001' }));
+}
+
+function makeLimiter() {
+  return new NaraRouterRateLimiter({ maxRequests: 30, windowMs: 60_000 });
+}
 
 test('1. Clear documents: verified successfully with high confidence', () => {
   const result = verifyPracticeAnalysis({
@@ -182,7 +192,7 @@ test('10. API timeout: backend and client timeouts handled gracefully without ha
 
 test('11. Rate limiting: HTTP 429 and Retry-After headers respected and reported', () => {
   assert.equal(parseRetryAfterMs('5'), 5000);
-  const err = mapNvidiaHttpError(429, 'Rate limit exceeded', DEFAULT_NVIDIA_MODEL, new Headers({ 'Retry-After': '10' }));
+  const err = mapNaraRouterHttpError(429, 'Rate limit exceeded', DEFAULT_NARAROUTER_MODEL, new Headers({ 'Retry-After': '10' }));
   assert.equal(err.status, 429);
   assert.equal(err.code, 'RATE_LIMITED');
   assert.equal(err.retryAfterSec, 10);
@@ -195,11 +205,13 @@ test('12. Empty responses: empty response body handled correctly', async () => {
         { question: 'Empty body test' },
         {
           config: TEST_CFG,
+          keyPool: makePool(),
+          limiter: makeLimiter(),
           maxAttempts: 1,
           fetchImpl: async () => new Response('', { status: 200 }),
         }
       ),
-    (err: unknown) => err instanceof NvidiaServiceError && err.code === 'EMPTY_RESPONSE'
+    (err: unknown) => err instanceof NaraRouterServiceError && err.code === 'EMPTY_RESPONSE'
   );
 });
 
@@ -210,11 +222,13 @@ test('13. Malformed responses: malformed JSON or invalid schema caught cleanly',
         { question: 'Malformed JSON test' },
         {
           config: TEST_CFG,
+          keyPool: makePool(),
+          limiter: makeLimiter(),
           maxAttempts: 1,
           fetchImpl: async () => new Response('{invalid json', { status: 200 }),
         }
       ),
-    (err: unknown) => err instanceof NvidiaServiceError && err.code === 'INVALID_JSON'
+    (err: unknown) => err instanceof NaraRouterServiceError && err.code === 'INVALID_JSON'
   );
 });
 
@@ -256,6 +270,8 @@ test('15. Network interruption: connection drop retried with exponential backoff
     { question: 'What is the historical significance of the Magna Carta in constitutional law?' },
     {
       config: TEST_CFG,
+      keyPool: makePool(),
+      limiter: makeLimiter(),
       maxAttempts: 3,
       baseBackoffMs: 20,
       jitterRandom: () => 0.5,

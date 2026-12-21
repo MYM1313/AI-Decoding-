@@ -195,10 +195,12 @@ export function HomeView({
               e.preventDefault();
               onOpenCompanion?.();
             }}
-            className="min-h-[54px] w-full sm:w-auto sm:min-w-[220px] inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] text-[#171717] text-sm font-medium transition-colors whitespace-nowrap"
+            className="min-h-[54px] w-full sm:w-auto sm:min-w-[220px] inline-flex items-center justify-center gap-2 px-4 sm:px-6 py-3.5 rounded-xl border border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] text-[#171717] text-sm font-medium transition-colors text-center"
           >
-            <Monitor className="w-4 h-4 text-[#6D5DFB]" aria-hidden="true" />
-            Open Companion Receiver (/companion)
+            <Monitor className="w-4 h-4 text-[#6D5DFB] shrink-0" aria-hidden="true" />
+            <span>
+              Open Companion Receiver<span className="hidden sm:inline"> (/companion)</span>
+            </span>
           </a>
         </div>
         <p className="text-xs text-[#737373] max-w-sm mx-auto">

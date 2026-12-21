@@ -57,7 +57,7 @@ test('analyzePracticeQuestionRequest parses valid response and slow response wit
   assert.equal(result.durationMs, 35);
 });
 
-test('analyzePracticeQuestionRequest retries transient network failure and raw gateway 503 with exponential backoff + jitter', async () => {
+test('analyzePracticeQuestionRequest retries transient network failure and raw gateway 502 with exponential backoff + jitter', async () => {
   let calls = 0;
   const sleeps: number[] = [];
 
@@ -77,7 +77,7 @@ test('analyzePracticeQuestionRequest retries transient network failure and raw g
           throw new TypeError('Failed to fetch');
         }
         if (calls === 2) {
-          return new Response('Service Unavailable', { status: 503 });
+          return new Response('Bad Gateway', { status: 502 });
         }
         return new Response(
           JSON.stringify({
@@ -111,19 +111,38 @@ test('analyzePracticeQuestionRequest does not retry 401, 400, 429, backend 502/5
     {
       name: '401 auth failure',
       response: () => new Response(JSON.stringify({ error: 'Invalid API key', code: 'UNAUTHORIZED' }), { status: 401 }),
-      expectedCode: 'API_ERROR',
+      expectedCode: 'AUTH_ERROR',
+    },
+    {
+      name: '403 permission denied',
+      response: () => new Response(JSON.stringify({ error: 'Forbidden', code: 'PERMISSION_DENIED' }), { status: 403 }),
+      expectedCode: 'PERMISSION_DENIED',
     },
     {
       name: '400 bad request',
-      response: () => new Response(JSON.stringify({ error: 'Invalid question', code: 'INVALID_QUESTION' }), { status: 400 }),
-      expectedCode: 'API_ERROR',
+      response: () => new Response(JSON.stringify({ error: 'Invalid question', code: 'BAD_REQUEST' }), { status: 400 }),
+      expectedCode: 'BAD_REQUEST',
     },
     {
-      name: '429 rate limited',
+      name: '400 unsupported image',
+      response: () => new Response(JSON.stringify({ error: 'Unsupported image', code: 'UNSUPPORTED_IMAGE' }), { status: 400 }),
+      expectedCode: 'UNSUPPORTED_IMAGE',
+    },
+    {
+      name: '429 rate limited (RPM)',
       response: () =>
         new Response(JSON.stringify({ error: 'Rate limit exceeded', code: 'RATE_LIMITED' }), {
           status: 429,
           headers: { 'Retry-After': '4' },
+        }),
+      expectedCode: 'RATE_LIMITED',
+    },
+    {
+      name: '429 token quota exhausted',
+      response: () =>
+        new Response(JSON.stringify({ error: 'Token quota exhausted', code: 'QUOTA_EXCEEDED' }), {
+          status: 429,
+          headers: { 'Retry-After': '30' },
         }),
       expectedCode: 'QUOTA_EXCEEDED',
     },
@@ -133,8 +152,32 @@ test('analyzePracticeQuestionRequest does not retry 401, 400, 429, backend 502/5
       expectedCode: 'API_ERROR',
     },
     {
+      name: '503 provider unavailable',
+      response: () =>
+        new Response(
+          JSON.stringify({
+            error: 'NaraRouter provider service is temporarily unavailable.',
+            code: 'PROVIDER_UNAVAILABLE',
+          }),
+          { status: 503, headers: { 'Retry-After': '15' } }
+        ),
+      expectedCode: 'PROVIDER_UNAVAILABLE',
+    },
+    {
+      name: '502 model unavailable',
+      response: () =>
+        new Response(
+          JSON.stringify({
+            error: 'NaraRouter model is temporarily unavailable.',
+            code: 'MODEL_UNAVAILABLE',
+          }),
+          { status: 502 }
+        ),
+      expectedCode: 'MODEL_UNAVAILABLE',
+    },
+    {
       name: '504 backend timeout',
-      response: () => new Response(JSON.stringify({ error: 'NVIDIA API request timed out.', code: 'TIMEOUT' }), { status: 504 }),
+      response: () => new Response(JSON.stringify({ error: 'NaraRouter API request timed out.', code: 'TIMEOUT' }), { status: 504 }),
       expectedCode: 'TIMEOUT',
     },
     {
