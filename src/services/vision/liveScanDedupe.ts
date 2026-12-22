@@ -83,6 +83,95 @@ export function computeAutoPickBackoffMs(
   return Math.min(60_000, Math.max(4_500, scaled));
 }
 
+export interface TransientAutoRetryInput {
+  errorCode: string;
+  retryAfterMs?: number;
+  currentRetryCount: number;
+}
+
+export interface TransientAutoRetryDecision {
+  shouldRetry: boolean;
+  nextRetryCount: number;
+  backoffMs: number;
+  isRateLimited: boolean;
+}
+
+/**
+ * Decides whether a failed auto-scan should unlock and retry automatically on the
+ * same stationary question without requiring the user to shake/move the device.
+ * Strictly bounded per question to protect the 30 RPM quota.
+ */
+export function decideTransientAutoRetry(
+  input: TransientAutoRetryInput
+): TransientAutoRetryDecision {
+  const code = (input.errorCode || '').toUpperCase();
+  const count = Math.max(0, Math.floor(input.currentRetryCount));
+  const safeRetryAfter =
+    typeof input.retryAfterMs === 'number' && Number.isFinite(input.retryAfterMs) && input.retryAfterMs > 0
+      ? Math.min(60_000, Math.round(input.retryAfterMs))
+      : 0;
+
+  // Never auto-retry permanent/credential/quota/input errors
+  if (
+    code === 'QUOTA_EXCEEDED' ||
+    code === 'AUTH_ERROR' ||
+    code === 'PERMISSION_DENIED' ||
+    code === 'BAD_REQUEST' ||
+    code === 'UNSUPPORTED_IMAGE' ||
+    code === 'MODEL_UNAVAILABLE' ||
+    code === 'INVALID_RESPONSE'
+  ) {
+    return { shouldRetry: false, nextRetryCount: count, backoffMs: 0, isRateLimited: false };
+  }
+
+  if (code === 'RATE_LIMITED') {
+    if (count >= 1) {
+      return { shouldRetry: false, nextRetryCount: count, backoffMs: 0, isRateLimited: true };
+    }
+    return {
+      shouldRetry: true,
+      nextRetryCount: count + 1,
+      backoffMs: Math.max(safeRetryAfter, 12_000),
+      isRateLimited: true,
+    };
+  }
+
+  if (code === 'PROVIDER_UNAVAILABLE') {
+    if (count >= 1) {
+      return { shouldRetry: false, nextRetryCount: count, backoffMs: 0, isRateLimited: false };
+    }
+    return {
+      shouldRetry: true,
+      nextRetryCount: count + 1,
+      backoffMs: Math.max(safeRetryAfter, 10_000),
+      isRateLimited: false,
+    };
+  }
+
+  // Transient network blip, timeout, or temporary server error:
+  // allow up to 2 calm automatic retries on the same steady question.
+  if (
+    code === 'NETWORK_ERROR' ||
+    code === 'TIMEOUT' ||
+    code === 'API_ERROR' ||
+    code === 'ERROR'
+  ) {
+    if (count >= 2) {
+      return { shouldRetry: false, nextRetryCount: count, backoffMs: 0, isRateLimited: false };
+    }
+    const baseMs = code === 'TIMEOUT' ? 3_500 : 3_000;
+    const backoffMs = Math.max(safeRetryAfter, baseMs * (count + 1));
+    return {
+      shouldRetry: true,
+      nextRetryCount: count + 1,
+      backoffMs: Math.min(12_000, backoffMs),
+      isRateLimited: false,
+    };
+  }
+
+  return { shouldRetry: false, nextRetryCount: count, backoffMs: 0, isRateLimited: false };
+}
+
 export function canRunAutoPickAttempt(input: AutoPickRateGuardInput): AutoPickRateGuardDecision {
   const windowMs = 60_000;
   const prunedTimestamps = input.recentAutoTimestamps.filter(

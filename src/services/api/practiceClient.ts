@@ -421,8 +421,8 @@ export async function analyzePracticeQuestionRequest(
   const sleep = options.sleepImpl ?? defaultSleep;
   const rand = options.jitterRandom ?? Math.random;
   const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_CLIENT_TIMEOUT_MS);
-  const maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 1));
-  const baseBackoffMs = Math.max(0, options.baseBackoffMs ?? 350);
+  const maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 2));
+  const baseBackoffMs = Math.max(0, options.baseBackoffMs ?? 450);
 
   const run = async (): Promise<AnalyzeClientResult> => {
     const start = performance.now();

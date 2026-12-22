@@ -50,6 +50,7 @@ import {
 import {
   canRunAutoPickAttempt,
   computeAutoPickBackoffMs,
+  decideTransientAutoRetry,
   shouldSkipAutoPickDuplicate,
 } from '../services/vision/liveScanDedupe';
 import {
@@ -271,6 +272,7 @@ export function ContinuousScanner({
   const autoPickHoldUntilRef = useRef<number>(0);
   const apiBackoffUntilRef = useRef<number>(0);
   const consecutiveApiFailuresRef = useRef<number>(0);
+  const failedRetryRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
   const lastAiAttemptAtRef = useRef<number>(0);
   const autoAttemptTimestampsRef = useRef<number[]>([]);
   const lastUnreadableAtRef = useRef<number>(0);
@@ -525,7 +527,7 @@ export function ContinuousScanner({
         });
       }
 
-      const refreshSceneLock = () => {
+      const refreshSceneLock = (options?: { lockAsAnswered?: boolean }) => {
         const v = videoRef.current;
         const liveSig =
           v && isVideoElementReady(v)
@@ -541,7 +543,9 @@ export function ContinuousScanner({
           // Always lock the frame signature that was actually analyzed rather than
           // whatever newer question the user moved to during OCR/AI latency.
           detectorRef.current.markCaptured(lockSig);
-          lastAnsweredSignatureRef.current = lockSig;
+          if (options?.lockAsAnswered !== false) {
+            lastAnsweredSignatureRef.current = lockSig;
+          }
           const sens = settingsRef.current.changeSensitivity ?? 0.03;
           if (
             captureSignature &&
@@ -1113,6 +1117,27 @@ export function ContinuousScanner({
         return;
       }
 
+      // Snapshot prior attempt state so transient failures or aborts never permanently
+      // blacklist this question or force the user to shake the phone to retry.
+      const prevAttemptedSnapshot = {
+        fingerprint: lastAttemptedOcrFingerprintRef.current,
+        question: lastAttemptedQuestionRef.current,
+        options: lastAttemptedOptionsRef.current,
+        rawOcr: lastAttemptedRawOcrRef.current,
+        signature: lastAttemptedSignatureRef.current,
+      };
+      const restoreAttemptSnapshot = () => {
+        lastAttemptedOcrFingerprintRef.current = prevAttemptedSnapshot.fingerprint;
+        lastAttemptedQuestionRef.current = prevAttemptedSnapshot.question;
+        lastAttemptedOptionsRef.current = prevAttemptedSnapshot.options;
+        lastAttemptedRawOcrRef.current = prevAttemptedSnapshot.rawOcr;
+        lastAttemptedSignatureRef.current = prevAttemptedSnapshot.signature;
+      };
+      const retryQuestionKey =
+        parsed?.fingerprint ||
+        (parsed?.question?.trim() ? computeContentFingerprint(parsed.question, parsed.options) : '') ||
+        'current-frame';
+
       if (parsed?.isValidPracticeQuestion && parsed.fingerprint) {
         lastAttemptedOcrFingerprintRef.current = parsed.fingerprint;
         lastAttemptedQuestionRef.current = parsed.question;
@@ -1122,14 +1147,15 @@ export function ContinuousScanner({
         lastAttemptedRawOcrRef.current = parsed.rawText.trim();
       }
 
-      // Lock the captured frame signature immediately before launching the AI call so camera noise
-      // or OCR flicker cannot queue a duplicate second AI request for the same question.
+      // Lock the captured frame signature only as in-flight (NOT as answered) before launching the AI call
+      // so camera noise cannot queue a duplicate request, while transient failures can unlock cleanly.
       if (triggerSource === 'auto-pick') {
-        refreshSceneLock();
+        refreshSceneLock({ lockAsAnswered: false });
       }
 
       // Guard against concurrent overlapping requests overwriting newer state
       if (isAnalyzingRef.current) {
+        restoreAttemptSnapshot();
         return;
       }
       analyzeAbortRef.current?.abort();
@@ -1207,6 +1233,9 @@ export function ContinuousScanner({
 
         consecutiveApiFailuresRef.current = 0;
         apiBackoffUntilRef.current = 0;
+        autoPickHoldUntilRef.current = 0;
+        failedRetryRef.current = { key: '', count: 0 };
+        onAnalysisError(null);
 
         const nextUsage: UsageStats = {
           ...usageRef.current,
@@ -1378,6 +1407,10 @@ export function ContinuousScanner({
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           if (mountedRef.current && reqSeq === activeRequestSeqRef.current) {
+            restoreAttemptSnapshot();
+            if (triggerSource === 'auto-pick') {
+              detectorRef.current.reset();
+            }
             onStatusChange('paused', 'Analysis cancelled');
           }
           return;
@@ -1387,8 +1420,55 @@ export function ContinuousScanner({
         }
         if (err instanceof PracticeApiError) {
           updateDiag({ lastApiStatus: `${err.code}${err.status ? ` (${err.status})` : ''}` });
+          if (err.code === 'QUOTA_EXCEEDED') {
+            if (triggerSource === 'auto-pick') {
+              refreshSceneLock({ lockAsAnswered: false });
+            }
+            onAnalysisError(null);
+            onStatusChange('quota-exceeded', 'AI tokens over · Scanning stays active');
+            voiceAnswerService.announceTokensOver();
+            setOverlayHint('AI tokens over · Move to next question');
+            return;
+          }
+
+          const currentRetryCount =
+            failedRetryRef.current.key === retryQuestionKey ? failedRetryRef.current.count : 0;
+          const retryDecision =
+            triggerSource === 'auto-pick'
+              ? decideTransientAutoRetry({
+                  errorCode: err.code,
+                  retryAfterMs: err.retryAfterMs,
+                  currentRetryCount,
+                })
+              : { shouldRetry: false, nextRetryCount: currentRetryCount, backoffMs: 0, isRateLimited: err.code === 'RATE_LIMITED' };
+
+          if (retryDecision.shouldRetry) {
+            failedRetryRef.current = {
+              key: retryQuestionKey,
+              count: retryDecision.nextRetryCount,
+            };
+            consecutiveApiFailuresRef.current += 1;
+            const retryUntil = Date.now() + retryDecision.backoffMs;
+            apiBackoffUntilRef.current = retryUntil;
+            autoPickHoldUntilRef.current = retryUntil;
+            // Unlock the stationary question so the auto-scan loop retries it automatically
+            // once the short backoff elapses — no phone shake required.
+            restoreAttemptSnapshot();
+            detectorRef.current.reset();
+            const waitSec = Math.max(1, Math.ceil(retryDecision.backoffMs / 1000));
+            onAnalysisError(null);
+            onStatusChange(
+              retryDecision.isRateLimited ? 'throttled' : 'processing-question',
+              retryDecision.isRateLimited
+                ? `Rate limit active · Retrying automatically in ${waitSec}s`
+                : `Temporary delay · Retrying automatically in ${waitSec}s`
+            );
+            setOverlayHint(`Retrying automatically in ${waitSec}s...`);
+            return;
+          }
+
           if (triggerSource === 'auto-pick') {
-            refreshSceneLock();
+            refreshSceneLock({ lockAsAnswered: false });
           }
           consecutiveApiFailuresRef.current += 1;
           const backoffMs = computeAutoPickBackoffMs(
@@ -1400,13 +1480,6 @@ export function ContinuousScanner({
           apiBackoffUntilRef.current = backoffUntil;
           autoPickHoldUntilRef.current = backoffUntil;
 
-          if (err.code === 'QUOTA_EXCEEDED') {
-            onAnalysisError(null);
-            onStatusChange('quota-exceeded', 'AI tokens over · Scanning stays active');
-            voiceAnswerService.announceTokensOver();
-            setOverlayHint('AI tokens over · Move to next question');
-            return;
-          }
           if (err.code === 'RATE_LIMITED') {
             const waitSec = Math.max(1, Math.ceil(backoffMs / 1000));
             onStatusChange('throttled', `Rate limit (30/min) · Auto-scan paused for ${waitSec}s`);
@@ -1462,8 +1535,36 @@ export function ContinuousScanner({
         } else {
           const message = err instanceof Error ? err.message : 'Failed to analyze question.';
           updateDiag({ lastApiStatus: 'ERROR' });
+          const currentRetryCount =
+            failedRetryRef.current.key === retryQuestionKey ? failedRetryRef.current.count : 0;
+          const retryDecision =
+            triggerSource === 'auto-pick'
+              ? decideTransientAutoRetry({
+                  errorCode: 'ERROR',
+                  currentRetryCount,
+                })
+              : { shouldRetry: false, nextRetryCount: currentRetryCount, backoffMs: 0, isRateLimited: false };
+
+          if (retryDecision.shouldRetry) {
+            failedRetryRef.current = {
+              key: retryQuestionKey,
+              count: retryDecision.nextRetryCount,
+            };
+            consecutiveApiFailuresRef.current += 1;
+            const retryUntil = Date.now() + retryDecision.backoffMs;
+            apiBackoffUntilRef.current = retryUntil;
+            autoPickHoldUntilRef.current = retryUntil;
+            restoreAttemptSnapshot();
+            detectorRef.current.reset();
+            const waitSec = Math.max(1, Math.ceil(retryDecision.backoffMs / 1000));
+            onAnalysisError(null);
+            onStatusChange('processing-question', `Temporary delay · Retrying automatically in ${waitSec}s`);
+            setOverlayHint(`Retrying automatically in ${waitSec}s...`);
+            return;
+          }
+
           if (triggerSource === 'auto-pick') {
-            refreshSceneLock();
+            refreshSceneLock({ lockAsAnswered: false });
           }
           consecutiveApiFailuresRef.current += 1;
           const backoffUntil =
@@ -2383,7 +2484,11 @@ export function ContinuousScanner({
 
     const handleOnline = () => {
       setIsOffline(false);
-      if (detectorRef.current.currentState !== 'locked' && !lastAnsweredQuestionRef.current) {
+      apiBackoffUntilRef.current = 0;
+      autoPickHoldUntilRef.current = 0;
+      consecutiveApiFailuresRef.current = 0;
+      failedRetryRef.current = { key: '', count: 0 };
+      if (!lastAnsweredQuestionRef.current || detectorRef.current.currentState !== 'locked') {
         detectorRef.current.reset();
       }
       if (streamRef.current) {
@@ -2453,26 +2558,36 @@ export function ContinuousScanner({
             liveImageQualityRef.current = quality.qualityScore;
             setLiveImageQuality(quality.qualityScore);
 
-            const evalResult = detectorRef.current.evaluateFrame(signature, isAnalyzingRef.current);
-            const currentSens = Math.max(0.045, settingsRef.current.changeSensitivity ?? 0.06);
-            const sceneChanged =
-              evalResult.state === 'changing' ||
-              evalResult.action === 'auto-pick' ||
-              evalResult.sceneDelta >= currentSens;
-            const majorSceneChanged = evalResult.sceneDelta >= Math.max(0.14, currentSens * 2.2);
+            const inCooldownOrHold =
+              nowMs < apiBackoffUntilRef.current || nowMs < autoPickHoldUntilRef.current;
 
-            if (sceneChanged) {
-              // Only clear local unreadable-frame hold on a genuine major page/scene switch;
-              // NEVER let scene jitter cancel an active API rate-limit / 503 outage backoff.
-              if (majorSceneChanged) {
-                autoPickHoldUntilRef.current = 0;
+            if (inCooldownOrHold) {
+              // Wait cleanly until backoff/hold expires without letting SceneChangeDetector
+              // consume and lock the 'auto-pick' trigger on a stationary question.
+              if (nowMs >= apiBackoffUntilRef.current && autoPickHoldUntilRef.current > nowMs) {
+                const prevQualitySig = lastAnsweredSignatureRef.current;
+                if (prevQualitySig) {
+                  const delta = computeSceneDelta(prevQualitySig, signature);
+                  const currentSens = Math.max(0.045, settingsRef.current.changeSensitivity ?? 0.06);
+                  if (delta >= Math.max(0.14, currentSens * 2.2)) {
+                    autoPickHoldUntilRef.current = 0;
+                  }
+                }
               }
-              currentParsedQuestionRef.current = null;
-              autoOptimizerRef.current.onNewPageDetected(nowMs, zoomLevelRef.current);
-              setLiveOcrConfidence(0);
-            }
+            } else {
+              const evalResult = detectorRef.current.evaluateFrame(signature, isAnalyzingRef.current);
+              const currentSens = Math.max(0.045, settingsRef.current.changeSensitivity ?? 0.06);
+              const sceneChanged =
+                evalResult.state === 'changing' ||
+                evalResult.action === 'auto-pick' ||
+                evalResult.sceneDelta >= currentSens;
 
-            if (nowMs >= apiBackoffUntilRef.current && nowMs >= autoPickHoldUntilRef.current) {
+              if (sceneChanged) {
+                currentParsedQuestionRef.current = null;
+                autoOptimizerRef.current.onNewPageDetected(nowMs, zoomLevelRef.current);
+                setLiveOcrConfidence(0);
+              }
+
               const unstable =
                 evalResult.motionDelta > 0.12 ||
                 evalResult.reason === 'scene-changing' ||
@@ -2541,6 +2656,10 @@ export function ContinuousScanner({
                 autoAttemptTimestampsRef.current = tickGuard.prunedTimestamps;
                 if (tickGuard.allowed) {
                   await runLiveFrameCapturePipeline(video, 'auto-pick', signature);
+                } else {
+                  // Do NOT discard this stationary auto-pick when cooldown/RPM cap only needs
+                  // a moment longer — reset so the next eligible tick scans it automatically.
+                  detectorRef.current.reset();
                 }
               }
             }
@@ -2758,6 +2877,7 @@ export function ContinuousScanner({
     apiBackoffUntilRef.current = 0;
     autoPickHoldUntilRef.current = 0;
     consecutiveApiFailuresRef.current = 0;
+    failedRetryRef.current = { key: '', count: 0 };
     lastAttemptedOcrFingerprintRef.current = '';
     lastAttemptedQuestionRef.current = '';
     lastAttemptedOptionsRef.current = [];

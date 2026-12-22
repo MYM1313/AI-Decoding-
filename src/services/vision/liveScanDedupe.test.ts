@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   canRunAutoPickAttempt,
   computeAutoPickBackoffMs,
+  decideTransientAutoRetry,
   isSimilarPartialOcrText,
   shouldSkipAutoPickDuplicate,
 } from './liveScanDedupe';
@@ -193,4 +194,50 @@ test('canRunAutoPickAttempt allows 5 normal spaced questions while enforcing bac
   });
   assert.equal(capped.allowed, false);
   assert.equal(capped.reason, 'auto-rpm-cap');
+});
+
+test('decideTransientAutoRetry retries transient network and timeout errors up to 2 times without locking while never retrying permanent errors', () => {
+  const net1 = decideTransientAutoRetry({ errorCode: 'NETWORK_ERROR', currentRetryCount: 0 });
+  assert.equal(net1.shouldRetry, true);
+  assert.equal(net1.nextRetryCount, 1);
+  assert.equal(net1.backoffMs, 3_000);
+
+  const net2 = decideTransientAutoRetry({ errorCode: 'NETWORK_ERROR', currentRetryCount: 1 });
+  assert.equal(net2.shouldRetry, true);
+  assert.equal(net2.nextRetryCount, 2);
+  assert.equal(net2.backoffMs, 6_000);
+
+  const netStop = decideTransientAutoRetry({ errorCode: 'NETWORK_ERROR', currentRetryCount: 2 });
+  assert.equal(netStop.shouldRetry, false);
+
+  const timeout1 = decideTransientAutoRetry({ errorCode: 'TIMEOUT', currentRetryCount: 0 });
+  assert.equal(timeout1.shouldRetry, true);
+  assert.equal(timeout1.backoffMs, 3_500);
+
+  const rate1 = decideTransientAutoRetry({
+    errorCode: 'RATE_LIMITED',
+    retryAfterMs: 15_000,
+    currentRetryCount: 0,
+  });
+  assert.equal(rate1.shouldRetry, true);
+  assert.equal(rate1.isRateLimited, true);
+  assert.equal(rate1.backoffMs, 15_000);
+
+  const rateStop = decideTransientAutoRetry({ errorCode: 'RATE_LIMITED', currentRetryCount: 1 });
+  assert.equal(rateStop.shouldRetry, false);
+
+  for (const permanent of [
+    'QUOTA_EXCEEDED',
+    'AUTH_ERROR',
+    'PERMISSION_DENIED',
+    'BAD_REQUEST',
+    'UNSUPPORTED_IMAGE',
+    'MODEL_UNAVAILABLE',
+  ]) {
+    assert.equal(
+      decideTransientAutoRetry({ errorCode: permanent, currentRetryCount: 0 }).shouldRetry,
+      false,
+      `${permanent} must not auto-retry`
+    );
+  }
 });
