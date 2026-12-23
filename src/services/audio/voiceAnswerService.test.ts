@@ -803,6 +803,49 @@ test('tap-anywhere unlock enables audioUnlocked on first tap, retries silently s
   assert.equal(spoken[4].text, 'Question number 6.');
 });
 
+test('unlockWithShortPhrase speaks only the short phrase ("Answer is A") and unlocks audio playback', () => {
+  const spoken: SpeechSynthesisUtteranceLike[] = [];
+  const synth: SpeechSynthesisLike = {
+    speak(u) {
+      spoken.push(u);
+      u.onstart?.({});
+    },
+    cancel() {},
+    pause() {},
+    resume() {},
+    getVoices: () => [{ name: 'Google US English', lang: 'en-US', default: true, localService: true }],
+  };
+  const createUtterance = (text: string): SpeechSynthesisUtteranceLike => ({
+    text,
+    lang: 'en-US',
+    rate: 1,
+    pitch: 1,
+    volume: 1,
+    voice: null,
+    onstart: null,
+    onend: null,
+    onerror: null,
+  });
+
+  const ctrl = createVoiceAnswerController({
+    synth,
+    createUtterance,
+    storage: null,
+    setTimeoutFn: ((fn: () => void) => {
+      fn();
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutFn: (() => undefined) as typeof clearTimeout,
+  });
+
+  assert.equal(ctrl.getState().audioUnlocked, false);
+  const res = ctrl.unlockWithShortPhrase('Answer is A');
+  assert.equal(res.spoken, true);
+  assert.equal(ctrl.getState().audioUnlocked, true);
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].text, 'Answer is A');
+});
+
 
 
 

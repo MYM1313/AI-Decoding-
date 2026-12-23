@@ -169,7 +169,18 @@ function computeShiftTolerantBlockDelta(a: FrameThumbSignature, b: FrameThumbSig
     for (let i = 0; i < topCount; i++) {
       topSum += blockScores[i];
     }
-    return Math.min(1, topSum / topCount);
+    const broadTopMean = topSum / topCount;
+
+    // Localized text-band peak: detects single-line on-screen question/option swaps
+    // on large mostly-static pages while +-1px neighborhood check still zeroes handheld tremor.
+    const peakCount = Math.max(2, Math.min(4, Math.ceil(blockScores.length * 0.045)));
+    let peakSum = 0;
+    for (let i = 0; i < peakCount; i++) {
+      peakSum += blockScores[i];
+    }
+    const localizedPeakMean = peakSum / peakCount;
+
+    return Math.min(1, Math.max(broadTopMean, localizedPeakMean * 0.72));
   }
 
   // 1D fallback for non-grid unit signatures
@@ -441,5 +452,42 @@ export function shouldAutoTriggerScan(input: AutoTriggerGateInput): boolean {
     return false;
   }
   return true;
+}
+
+export interface StationaryProbeInput {
+  detectorState: SceneDetectorState;
+  isAnalyzing: boolean;
+  isCaptureBusy?: boolean;
+  isBlank: boolean;
+  isBlurry: boolean;
+  sceneDelta: number;
+  nowMs: number;
+  lastProbeAtMs: number;
+  lastSolvedAtMs?: number;
+}
+
+/**
+ * Decides whether a locked stationary camera view should run a local-only OCR text check
+ * to catch subtle on-screen next-question swaps where overall pixel delta stays below changeThreshold.
+ */
+export function shouldProbeStationaryChange(input: StationaryProbeInput): boolean {
+  if (
+    input.detectorState !== 'locked' ||
+    input.isAnalyzing ||
+    input.isCaptureBusy ||
+    input.isBlank ||
+    input.isBlurry
+  ) {
+    return false;
+  }
+  const sinceSolve =
+    typeof input.lastSolvedAtMs === 'number' && input.lastSolvedAtMs > 0
+      ? input.nowMs - input.lastSolvedAtMs
+      : Number.POSITIVE_INFINITY;
+  if (sinceSolve < 1_000) {
+    return false;
+  }
+  const intervalMs = input.sceneDelta >= 0.015 ? 850 : 1_500;
+  return input.nowMs - input.lastProbeAtMs >= intervalMs;
 }
 

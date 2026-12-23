@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Camera, History, Home, Loader2, Monitor, ScanLine, Settings as SettingsIcon, Volume2 } from 'lucide-react';
+import { AlertTriangle, Camera, History, Home, Loader2, Monitor, ScanLine, Settings as SettingsIcon } from 'lucide-react';
 import {
   buildCompanionStudyPayload,
   buildCompanionVisibilityAlert,
@@ -175,19 +175,8 @@ export default function App() {
     initialQuestionSession.activeEntry ? 'saved' : null
   );
   const [analysisError, setAnalysisError] = useState<string | null>(null);
-  const [voiceUnlocked, setVoiceUnlocked] = useState<boolean>(
-    () => voiceAnswerService.getState().audioUnlocked
-  );
-  const [voiceSupported, setVoiceSupported] = useState<boolean>(
-    () => voiceAnswerService.getState().supported
-  );
-
-  useEffect(() => {
-    return voiceAnswerService.subscribe((next) => {
-      setVoiceUnlocked(next.audioUnlocked);
-      setVoiceSupported(next.supported);
-    });
-  }, []);
+  const [initialAudioGateDone, setInitialAudioGateDone] = useState<boolean>(false);
+  const lockedScrollYRef = useRef<number>(0);
   const [diagnostics, setDiagnostics] = useState<PipelineDiagnostics>(INITIAL_DIAGNOSTICS);
   const [lastSubmittedPayload, setLastSubmittedPayload] = useState<{
     question: string;
@@ -372,10 +361,120 @@ export default function App() {
   }, [view]);
 
   const handleStartScanning = () => {
-    voiceAnswerService.unlock();
     setAnalysisError(null);
     changeView('scanner');
   };
+
+  // Auto-scroll to the large Play Audio button and lock scrolling until clicked
+  useEffect(() => {
+    if (view !== 'scanner' || initialAudioGateDone || typeof window === 'undefined') {
+      return;
+    }
+
+    let active = true;
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtmlOverflow = html.style.overflow;
+    const prevBodyOverflow = body.style.overflow;
+    const prevHtmlOverscroll = html.style.overscrollBehavior;
+    const prevBodyOverscroll = body.style.overscrollBehavior;
+
+    const scrollTargetIntoView = () => {
+      if (!active) return;
+      const playSection = document.querySelector<HTMLElement>('[data-testid="initial-audio-play-section"]');
+      if (playSection) {
+        const rect = playSection.getBoundingClientRect();
+        const targetY = Math.max(
+          0,
+          Math.round(window.scrollY + rect.top - Math.max(24, (window.innerHeight - rect.height) * 0.5))
+        );
+        lockedScrollYRef.current = targetY;
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(scrollTargetIntoView);
+    const settleTimerId = window.setTimeout(scrollTargetIntoView, 80);
+
+    html.style.overflow = 'hidden';
+    body.style.overflow = 'hidden';
+    html.style.overscrollBehavior = 'none';
+    body.style.overscrollBehavior = 'none';
+
+    const preventWheel = (e: WheelEvent) => {
+      e.preventDefault();
+    };
+    const preventTouchMove = (e: TouchEvent) => {
+      e.preventDefault();
+    };
+    const preventScrollKeys = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown' ||
+        e.key === ' ' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
+        e.preventDefault();
+      }
+    };
+    const keepScrollPinned = () => {
+      if (active && Math.abs(window.scrollY - lockedScrollYRef.current) > 2) {
+        window.scrollTo(0, lockedScrollYRef.current);
+      }
+    };
+
+    window.addEventListener('wheel', preventWheel, { passive: false });
+    window.addEventListener('touchmove', preventTouchMove, { passive: false });
+    window.addEventListener('keydown', preventScrollKeys, { passive: false });
+    window.addEventListener('scroll', keepScrollPinned, { passive: true });
+
+    return () => {
+      active = false;
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimerId);
+      window.removeEventListener('wheel', preventWheel);
+      window.removeEventListener('touchmove', preventTouchMove);
+      window.removeEventListener('keydown', preventScrollKeys);
+      window.removeEventListener('scroll', keepScrollPinned);
+      html.style.overflow = prevHtmlOverflow;
+      body.style.overflow = prevBodyOverflow;
+      html.style.overscrollBehavior = prevHtmlOverscroll;
+      body.style.overscrollBehavior = prevBodyOverscroll;
+    };
+  }, [view, initialAudioGateDone]);
+
+  const handleInitialAudioPlayClick = useCallback(() => {
+    voiceAnswerService.unlockWithShortPhrase('Answer is A');
+    setInitialAudioGateDone(true);
+
+    if (typeof window !== 'undefined') {
+      document.documentElement.style.overflow = '';
+      document.body.style.overflow = '';
+      document.documentElement.style.overscrollBehavior = '';
+      document.body.style.overscrollBehavior = '';
+
+      window.requestAnimationFrame(() => {
+        const preview = document.querySelector<HTMLElement>('[data-testid="camera-preview-viewport"]');
+        if (preview) {
+          preview.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+    }
+  }, []);
 
   const handleScanRegionChange = useCallback((nextRegion: ScanRegion) => {
     setSettings((prev) => {
@@ -1283,25 +1382,16 @@ export default function App() {
         {view === 'scanner' && (
           <div
             className="w-full space-y-6"
-            onPointerDownCapture={(e) => voiceAnswerService.unlock(e.nativeEvent)}
-            onTouchEndCapture={(e) => voiceAnswerService.unlock(e.nativeEvent)}
-            onClickCapture={(e) => voiceAnswerService.unlock(e.nativeEvent)}
+            data-scroll-locked={!initialAudioGateDone ? 'true' : 'false'}
           >
-            {voiceSupported && !voiceUnlocked && (
-              <div
-                role="status"
-                aria-live="polite"
-                data-testid="tap-anywhere-voice-prompt"
-                className="w-full bg-[#6D5DFB] text-white px-4 py-2 text-xs font-medium flex items-center justify-center gap-2 cursor-pointer select-none"
-              >
-                <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Tap anywhere on this screen once to enable automatic voice answers</span>
-              </div>
-            )}
             {/* 1. Full-Width & Tall Full-Screen Camera Preview */}
             <ContinuousScanner
               settings={settings}
               usageStats={usageStats}
+              pipelineStatus={pipelineStatus}
+              latestResult={activeResult}
+              showInitialAudioPlayButton={!initialAudioGateDone}
+              onInitialAudioPlayClick={handleInitialAudioPlayClick}
               autoStartCamera
               externalCancelEpoch={scannerCancelEpoch}
               onStatusChange={(status, detail) => {

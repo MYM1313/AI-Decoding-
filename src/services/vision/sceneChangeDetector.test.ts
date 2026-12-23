@@ -269,3 +269,84 @@ test('shouldAutoTriggerScan fires strictly once per question and blocks wait-mot
   );
 });
 
+test('SceneChangeDetector detects compact single-line stationary question swap without camera shake', () => {
+  const w = 96;
+  const h = 72;
+  const buildStaticScreenWithLine = (lineOffsetX: number, lineLen: number) => {
+    const arr = new Uint8Array(w * h).fill(250);
+    // Static chrome top/bottom occupying most of viewport
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < w; x++) arr[y * w + x] = 220;
+    }
+    // Single thin text line replacing previous question in exact same area
+    for (let dy = 0; dy < 3; dy++) {
+      for (let dx = 0; dx < lineLen; dx++) {
+        arr[(24 + dy) * w + (lineOffsetX + dx)] = (dx % 2 === 0 ? 30 : 120);
+      }
+    }
+    return arr;
+  };
+
+  const q1 = buildSignatureFromGrayscale(buildStaticScreenWithLine(16, 22), w, h);
+  const q2 = buildSignatureFromGrayscale(buildStaticScreenWithLine(34, 42), w, h);
+
+  assert.ok(computeSceneDelta(q1, q2) >= 0.045, 'Localized text peak should register subtle screen swaps');
+
+  const detector = new SceneChangeDetector({
+    changeThreshold: 0.045,
+    requiredStableSamples: 2,
+  });
+  detector.markCaptured(q1);
+  assert.equal(detector.evaluateFrame(q2, false).reason, 'scene-changing');
+  detector.evaluateFrame(q2, false);
+  const picked = detector.evaluateFrame(q2, false);
+  assert.equal(picked.action, 'auto-pick');
+});
+
+test('shouldProbeStationaryChange gates periodic local OCR checks cleanly on locked frames', async () => {
+  const { shouldProbeStationaryChange } = await import('./sceneChangeDetector');
+
+  assert.equal(
+    shouldProbeStationaryChange({
+      detectorState: 'locked',
+      isAnalyzing: false,
+      isCaptureBusy: false,
+      isBlank: false,
+      isBlurry: false,
+      sceneDelta: 0.02,
+      nowMs: 10_000,
+      lastProbeAtMs: 9_000,
+      lastSolvedAtMs: 5_000,
+    }),
+    true
+  );
+
+  // Respects analyzing/blurry/recent-solve guards
+  assert.equal(
+    shouldProbeStationaryChange({
+      detectorState: 'locked',
+      isAnalyzing: true,
+      isBlank: false,
+      isBlurry: false,
+      sceneDelta: 0.03,
+      nowMs: 10_000,
+      lastProbeAtMs: 5_000,
+      lastSolvedAtMs: 5_000,
+    }),
+    false
+  );
+  assert.equal(
+    shouldProbeStationaryChange({
+      detectorState: 'locked',
+      isAnalyzing: false,
+      isBlank: false,
+      isBlurry: false,
+      sceneDelta: 0.03,
+      nowMs: 10_000,
+      lastProbeAtMs: 5_000,
+      lastSolvedAtMs: 9_400,
+    }),
+    false
+  );
+});
+

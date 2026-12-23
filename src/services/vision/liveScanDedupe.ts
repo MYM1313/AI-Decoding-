@@ -191,7 +191,7 @@ export function canRunAutoPickAttempt(input: AutoPickRateGuardInput): AutoPickRa
     };
   }
 
-  const effectiveCooldownMs = Math.max(3_500, input.cooldownMs || 0);
+  const effectiveCooldownMs = Math.max(1_800, input.cooldownMs || 0);
   if (input.lastAttemptAtMs > 0 && input.nowMs - input.lastAttemptAtMs < effectiveCooldownMs) {
     return {
       allowed: false,
@@ -201,7 +201,7 @@ export function canRunAutoPickAttempt(input: AutoPickRateGuardInput): AutoPickRa
     };
   }
 
-  const maxAutoPerMinute = Math.max(4, Math.min(15, input.maxAutoPerMinute ?? 10));
+  const maxAutoPerMinute = Math.max(4, Math.min(20, input.maxAutoPerMinute ?? 10));
   if (prunedTimestamps.length >= maxAutoPerMinute) {
     const oldest = prunedTimestamps[0] ?? input.nowMs;
     return {
@@ -215,8 +215,47 @@ export function canRunAutoPickAttempt(input: AutoPickRateGuardInput): AutoPickRa
   return { allowed: true, waitMs: 0, prunedTimestamps };
 }
 
+export const MAX_REQUESTS_PER_SINGLE_QUESTION = 3;
+
+export function canAttemptQuestionBudget(
+  attemptCounts: ReadonlyMap<string, number>,
+  questionKey: string,
+  maxRequests = MAX_REQUESTS_PER_SINGLE_QUESTION
+): boolean {
+  const cleanKey = questionKey.trim();
+  if (!cleanKey) return true;
+  return (attemptCounts.get(cleanKey) ?? 0) < Math.max(1, maxRequests);
+}
+
+export function recordQuestionBudgetAttempt(
+  attemptCounts: Map<string, number>,
+  questionKey: string
+): number {
+  const cleanKey = questionKey.trim();
+  if (!cleanKey) return 1;
+  const next = (attemptCounts.get(cleanKey) ?? 0) + 1;
+  attemptCounts.set(cleanKey, next);
+  if (attemptCounts.size > 60) {
+    const firstKey = attemptCounts.keys().next().value;
+    if (typeof firstKey === 'string') {
+      attemptCounts.delete(firstKey);
+    }
+  }
+  return next;
+}
+
 const NEGATION_WORD_RE = /\b(?:not|never|except|false|incorrect|least|without)\b/gi;
 const NUMERIC_TOKEN_RE = /(?:^|[^\w.])(-?\d+(?:\.\d+)?)(?=$|[^\w.])/g;
+
+export function extractExplicitQuestionNumber(text: string): number | null {
+  if (!text) return null;
+  const qHeader =
+    /(?:^|\n)\s*(?:question\s*(?:no\.?|number|#)?|q\.?)\s*(\d{1,3})\b/i.exec(text) ??
+    /^\s*(\d{1,3})\s*[.)]\s+\S/.exec(text);
+  if (!qHeader) return null;
+  const parsed = Number.parseInt(qHeader[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
 
 function extractNormalizedWordsAndNumbers(text: string): {
   words: string[];
@@ -266,6 +305,12 @@ export function isSimilarPartialOcrText(
   const cleanCandidate = candidateText.trim();
   const cleanRef = referenceText.trim();
   if (!cleanCandidate || !cleanRef) return false;
+
+  const qNumCand = extractExplicitQuestionNumber(cleanCandidate);
+  const qNumRef = extractExplicitQuestionNumber(cleanRef);
+  if (qNumCand !== null && qNumRef !== null && qNumCand !== qNumRef) {
+    return false;
+  }
 
   const cand = extractNormalizedWordsAndNumbers(cleanCandidate);
   const ref = extractNormalizedWordsAndNumbers(cleanRef);
@@ -325,28 +370,33 @@ export function shouldSkipAutoPickDuplicate(
     .join(' ');
 
   if (candidateText) {
+    const overlapFloor = input.parsed?.isValidPracticeQuestion ? 0.78 : 0.58;
     if (
       lastAnsweredCombined &&
-      isSimilarPartialOcrText(candidateText, lastAnsweredCombined, 0.58)
+      isSimilarPartialOcrText(candidateText, lastAnsweredCombined, overlapFloor)
     ) {
       return { skip: true, reason: 'partial-ocr-match' };
     }
     if (
       input.lastAnsweredRawOcr &&
-      isSimilarPartialOcrText(candidateText, input.lastAnsweredRawOcr, 0.58)
+      isSimilarPartialOcrText(candidateText, input.lastAnsweredRawOcr, overlapFloor)
     ) {
       return { skip: true, reason: 'partial-ocr-match' };
     }
     if (
       input.lastAttemptedRawOcr &&
-      isSimilarPartialOcrText(candidateText, input.lastAttemptedRawOcr, 0.68)
+      isSimilarPartialOcrText(
+        candidateText,
+        input.lastAttemptedRawOcr,
+        input.parsed?.isValidPracticeQuestion ? 0.82 : 0.68
+      )
     ) {
       return { skip: true, reason: 'partial-ocr-match' };
     }
     if (input.completedEntries && input.completedEntries.length > 0) {
       for (const entry of input.completedEntries) {
         const entryText = [entry.question, ...(entry.options ?? [])].filter(Boolean).join(' ');
-        if (entryText && isSimilarPartialOcrText(candidateText, entryText, 0.72)) {
+        if (entryText && isSimilarPartialOcrText(candidateText, entryText, 0.78)) {
           return { skip: true, reason: 'completed-partial-match' };
         }
       }
@@ -355,7 +405,7 @@ export function shouldSkipAutoPickDuplicate(
 
   if ((!input.parsed || !input.parsed.isValidPracticeQuestion) && input.captureSignature) {
     const sensitivity = Math.max(0.03, input.changeSensitivity ?? 0.06);
-    const minDistinctVisualDelta = Math.max(0.14, sensitivity * 2.2);
+    const minDistinctVisualDelta = Math.max(0.075, sensitivity * 1.35);
     const nowMs = input.nowMs ?? Date.now();
 
     if (input.lastAnsweredSignature) {
@@ -372,7 +422,7 @@ export function shouldSkipAutoPickDuplicate(
         typeof input.lastSolvedAtMs === 'number' && input.lastSolvedAtMs > 0
           ? nowMs - input.lastSolvedAtMs
           : Number.POSITIVE_INFINITY;
-      if (elapsedSinceSolve < 8000 && delta < 0.22) {
+      if (elapsedSinceSolve < 2_200 && delta < 0.12) {
         return {
           skip: true,
           reason: 'post-solve-visual-hold',
@@ -395,7 +445,7 @@ export function shouldSkipAutoPickDuplicate(
         typeof input.lastAttemptedAtMs === 'number' && input.lastAttemptedAtMs > 0
           ? nowMs - input.lastAttemptedAtMs
           : Number.POSITIVE_INFINITY;
-      if (elapsedSinceAttempt < 8000 && attemptDelta < 0.22) {
+      if (elapsedSinceAttempt < 2_200 && attemptDelta < 0.12) {
         return {
           skip: true,
           reason: 'post-attempt-visual-hold',

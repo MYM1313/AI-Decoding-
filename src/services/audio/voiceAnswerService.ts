@@ -949,6 +949,64 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     }
   };
 
+  /**
+   * Explicitly initiates session audio inside a user button click by speaking a crisp
+   * 2-3 word confirmation phrase (e.g. "Answer is A") and unlocking browser TTS cleanly.
+   */
+  const unlockWithShortPhrase = (phrase = 'Answer is A'): { spoken: boolean } => {
+    const cleanPhrase = phrase.trim() || 'Answer is A';
+    awaitingFirstPlayback = null;
+    pendingBlockedPlayback = null;
+    pendingVoicesRetry = null;
+    tokensOverAnnounced = false;
+    cancelHardwareSpeech('initial-play-unlock');
+
+    audioUnlocked = true;
+    emit({ audioUnlocked: true, errorMessage: null });
+
+    if (!supported || !synth || !createUtterance) {
+      return { spoken: false };
+    }
+
+    try {
+      ensureSynthResumed(true);
+      const token = sessionToken;
+      const utterance = createUtterance(cleanPhrase);
+      utterance.lang = 'en-US';
+      utterance.rate = state.speed;
+      utterance.pitch = 1.0;
+      utterance.volume = state.muted ? 0 : Math.max(0.5, state.volume);
+      const picked = refreshVoiceList();
+      if (picked) {
+        try {
+          utterance.voice = picked;
+        } catch {
+          // Ignore browser voice assignment quirks
+        }
+      }
+      utterance.onstart = () => {
+        if (token !== sessionToken) return;
+        audioUnlocked = true;
+        activeUtteranceStarted = true;
+        emit({ audioUnlocked: true });
+      };
+      utterance.onend = () => {
+        if (token !== sessionToken) return;
+        detachActiveUtterance();
+      };
+      utterance.onerror = () => {
+        if (token !== sessionToken) return;
+        detachActiveUtterance();
+      };
+      activeUtterance = utterance;
+      synth.speak(utterance);
+      return { spoken: true };
+    } catch {
+      detachActiveUtterance();
+      return { spoken: false };
+    }
+  };
+
   if (attachUnlock && typeof window !== 'undefined') {
     try {
       window.addEventListener('pointerdown', handleUserGestureUnlock, { passive: true, capture: true });
@@ -1344,6 +1402,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     syncPreviewOnly,
     speakPracticeAnswer,
     unlock: handleUserGestureUnlock,
+    unlockWithShortPhrase,
     pause,
     resume,
     stop,

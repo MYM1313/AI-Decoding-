@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canAttemptQuestionBudget,
   canRunAutoPickAttempt,
   computeAutoPickBackoffMs,
   decideTransientAutoRetry,
+  extractExplicitQuestionNumber,
   isSimilarPartialOcrText,
+  MAX_REQUESTS_PER_SINGLE_QUESTION,
+  recordQuestionBudgetAttempt,
   shouldSkipAutoPickDuplicate,
 } from './liveScanDedupe';
 import { buildSignatureFromGrayscale } from './sceneChangeDetector';
@@ -240,4 +244,34 @@ test('decideTransientAutoRetry retries transient network and timeout errors up t
       `${permanent} must not auto-retry`
     );
   }
+});
+
+test('extractExplicitQuestionNumber separates consecutive numbered questions sharing boilerplate text', () => {
+  assert.equal(extractExplicitQuestionNumber('Question 4\nSelect an option\nClear Response'), 4);
+  assert.equal(extractExplicitQuestionNumber('Question 5\nSelect an option\nClear Response'), 5);
+
+  assert.equal(
+    isSimilarPartialOcrText(
+      'Question 5\nSelect the best option to complete the sentence accurately',
+      'Question 4\nSelect the best option to complete the sentence accurately',
+      0.58
+    ),
+    false
+  );
+});
+
+test('canAttemptQuestionBudget enforces 1 to max 3 requests per single question', () => {
+  const counts = new Map<string, number>();
+  assert.equal(MAX_REQUESTS_PER_SINGLE_QUESTION, 3);
+
+  assert.equal(canAttemptQuestionBudget(counts, 'q1'), true);
+  assert.equal(recordQuestionBudgetAttempt(counts, 'q1'), 1);
+  assert.equal(canAttemptQuestionBudget(counts, 'q1'), true);
+  assert.equal(recordQuestionBudgetAttempt(counts, 'q1'), 2);
+  assert.equal(canAttemptQuestionBudget(counts, 'q1'), true);
+  assert.equal(recordQuestionBudgetAttempt(counts, 'q1'), 3);
+  assert.equal(canAttemptQuestionBudget(counts, 'q1'), false);
+
+  // Moving to next question gets fresh 1..3 budget immediately
+  assert.equal(canAttemptQuestionBudget(counts, 'q2'), true);
 });
