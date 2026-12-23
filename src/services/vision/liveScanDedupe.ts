@@ -4,6 +4,7 @@ import {
   computeStationaryTextDelta,
   type FrameThumbSignature,
 } from './sceneChangeDetector';
+import { computeDarkInkZoneDelta } from './darkInkZoneDetector';
 
 export interface CompletedQuestionSnapshot {
   fingerprint: string;
@@ -424,6 +425,7 @@ export function shouldSkipAutoPickDuplicate(
     const sensitivity = Math.max(0.035, input.changeSensitivity ?? 0.05);
     const minDistinctVisualDelta = Math.max(0.042, sensitivity * 0.95);
     const minStationaryTextDelta = 0.16;
+    const minDarkInkZoneDelta = 0.11;
     const nowMs = input.nowMs ?? Date.now();
 
     if (input.lastAnsweredSignature) {
@@ -432,11 +434,19 @@ export function shouldSkipAutoPickDuplicate(
         input.lastAnsweredSignature,
         input.captureSignature
       );
-      if (delta < minDistinctVisualDelta && statDelta < minStationaryTextDelta) {
+      const darkInkDelta = computeDarkInkZoneDelta(
+        input.lastAnsweredSignature.darkInkZones,
+        input.captureSignature.darkInkZones
+      ).zoneDelta;
+      if (
+        delta < minDistinctVisualDelta &&
+        statDelta < minStationaryTextDelta &&
+        darkInkDelta < minDarkInkZoneDelta
+      ) {
         return {
           skip: true,
           reason: 'visual-delta-too-small',
-          sceneDelta: delta,
+          sceneDelta: Math.max(delta, darkInkDelta * 0.6),
         };
       }
 
@@ -444,11 +454,16 @@ export function shouldSkipAutoPickDuplicate(
         typeof input.lastSolvedAtMs === 'number' && input.lastSolvedAtMs > 0
           ? nowMs - input.lastSolvedAtMs
           : Number.POSITIVE_INFINITY;
-      if (elapsedSinceSolve < 900 && delta < 0.08 && statDelta < minStationaryTextDelta) {
+      if (
+        elapsedSinceSolve < 900 &&
+        delta < 0.08 &&
+        statDelta < minStationaryTextDelta &&
+        darkInkDelta < minDarkInkZoneDelta
+      ) {
         return {
           skip: true,
           reason: 'post-solve-visual-hold',
-          sceneDelta: delta,
+          sceneDelta: Math.max(delta, darkInkDelta * 0.6),
         };
       }
     }
@@ -459,11 +474,19 @@ export function shouldSkipAutoPickDuplicate(
         input.lastAttemptedSignature,
         input.captureSignature
       );
-      if (attemptDelta < minDistinctVisualDelta && attemptStatDelta < minStationaryTextDelta) {
+      const attemptDarkInkDelta = computeDarkInkZoneDelta(
+        input.lastAttemptedSignature.darkInkZones,
+        input.captureSignature.darkInkZones
+      ).zoneDelta;
+      if (
+        attemptDelta < minDistinctVisualDelta &&
+        attemptStatDelta < minStationaryTextDelta &&
+        attemptDarkInkDelta < minDarkInkZoneDelta
+      ) {
         return {
           skip: true,
           reason: 'attempt-visual-delta-too-small',
-          sceneDelta: attemptDelta,
+          sceneDelta: Math.max(attemptDelta, attemptDarkInkDelta * 0.6),
         };
       }
 
@@ -471,11 +494,16 @@ export function shouldSkipAutoPickDuplicate(
         typeof input.lastAttemptedAtMs === 'number' && input.lastAttemptedAtMs > 0
           ? nowMs - input.lastAttemptedAtMs
           : Number.POSITIVE_INFINITY;
-      if (elapsedSinceAttempt < 900 && attemptDelta < 0.08 && attemptStatDelta < minStationaryTextDelta) {
+      if (
+        elapsedSinceAttempt < 900 &&
+        attemptDelta < 0.08 &&
+        attemptStatDelta < minStationaryTextDelta &&
+        attemptDarkInkDelta < minDarkInkZoneDelta
+      ) {
         return {
           skip: true,
           reason: 'post-attempt-visual-hold',
-          sceneDelta: attemptDelta,
+          sceneDelta: Math.max(attemptDelta, attemptDarkInkDelta * 0.6),
         };
       }
     }

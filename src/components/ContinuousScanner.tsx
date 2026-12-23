@@ -53,6 +53,7 @@ import {
   shouldProbeStationaryChange,
   type FrameThumbSignature,
 } from '../services/vision/sceneChangeDetector';
+import { computeDarkInkZoneDelta } from '../services/vision/darkInkZoneDetector';
 import {
   canAttemptQuestionBudget,
   canRunAutoPickAttempt,
@@ -2858,11 +2859,15 @@ export function ContinuousScanner({
                 if (prevQualitySig) {
                   const delta = computeSceneDelta(prevQualitySig, signature);
                   const statDelta = computeStationaryTextDelta(prevQualitySig, signature);
+                  const inkZoneDelta = computeDarkInkZoneDelta(
+                    prevQualitySig.darkInkZones,
+                    signature.darkInkZones
+                  ).zoneDelta;
                   const currentSens = Math.max(
                     0.038,
                     Math.min(0.055, settingsRef.current.changeSensitivity ?? 0.05)
                   );
-                  if (delta >= currentSens || statDelta >= 0.16) {
+                  if (delta >= currentSens || statDelta >= 0.16 || inkZoneDelta >= 0.11) {
                     autoPickHoldUntilRef.current = 0;
                     lastUnreadableAtRef.current = 0;
                     currentParsedQuestionRef.current = null;
@@ -2879,11 +2884,18 @@ export function ContinuousScanner({
               const stationaryDelta = lastAnsweredSignatureRef.current
                 ? computeStationaryTextDelta(lastAnsweredSignatureRef.current, signature)
                 : 0;
+              const darkInkZoneDelta = lastAnsweredSignatureRef.current
+                ? computeDarkInkZoneDelta(
+                    lastAnsweredSignatureRef.current.darkInkZones,
+                    signature.darkInkZones
+                  ).zoneDelta
+                : 0;
               const sceneChanged =
                 evalResult.state === 'changing' ||
                 evalResult.action === 'auto-pick' ||
                 evalResult.sceneDelta >= currentSens ||
-                stationaryDelta >= 0.16;
+                stationaryDelta >= 0.16 ||
+                darkInkZoneDelta >= 0.11;
 
               if (sceneChanged) {
                 currentParsedQuestionRef.current = null;

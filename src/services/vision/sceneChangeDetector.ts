@@ -1,3 +1,9 @@
+import {
+  buildDarkInkZonesFromGrayscale,
+  computeDarkInkZoneDelta,
+  type DarkInkZoneSignature,
+} from './darkInkZoneDetector';
+
 export interface FrameThumbSignature {
   pixels: Uint8Array;
   width?: number;
@@ -7,6 +13,8 @@ export interface FrameThumbSignature {
   sharpness?: number;
   isBlurry?: boolean;
   isBlank: boolean;
+  /** Optional 4x crisp Dark-Ink multi-zone signature (Header Question-# + Middle Text + Row Widths). */
+  darkInkZones?: DarkInkZoneSignature | null;
 }
 
 export type SceneDetectorState =
@@ -104,7 +112,12 @@ export function buildSignatureFromGrayscale(
     isBlurry = !isBlank && stdDev >= 6.0 && sharpness < 14.0;
   }
 
-  return { pixels, width, height, mean, stdDev, sharpness, isBlurry, isBlank };
+  const darkInkZones =
+    !isBlank && w >= 192 && h >= 144
+      ? buildDarkInkZonesFromGrayscale(pixels, w, h)
+      : null;
+
+  return { pixels, width, height, mean, stdDev, sharpness, isBlurry, isBlank, darkInkZones };
 }
 
 function computeShiftTolerantBlockDelta(a: FrameThumbSignature, b: FrameThumbSignature): number {
@@ -400,8 +413,14 @@ export class SceneChangeDetector {
     const stationaryDelta = this.capturedSignature
       ? computeStationaryTextDelta(this.capturedSignature, current)
       : 0;
+    const darkInk = this.capturedSignature
+      ? computeDarkInkZoneDelta(this.capturedSignature.darkInkZones, current.darkInkZones)
+      : { zoneDelta: 0, headerDelta: 0, middleCellDelta: 0, rowWidthDelta: 0 };
+    const motionDarkInk = this.previousSignature
+      ? computeDarkInkZoneDelta(this.previousSignature.darkInkZones, current.darkInkZones)
+      : { zoneDelta: 0, headerDelta: 0, middleCellDelta: 0, rowWidthDelta: 0 };
 
-    if (motionDelta < 0.015) {
+    if (motionDelta < 0.025 && motionDarkInk.zoneDelta < 0.06) {
       this.stationarySteadySamples += 1;
     } else {
       this.stationarySteadySamples = 0;
@@ -443,9 +462,14 @@ export class SceneChangeDetector {
 
     const stationaryChangeConfirmed =
       this.stationarySteadySamples >= 2 && stationaryDelta >= 0.16 && motionDelta < 0.015;
+    const darkInkChangeConfirmed =
+      this.stationarySteadySamples >= 2 &&
+      darkInk.zoneDelta >= 0.11 &&
+      motionDelta < 0.025 &&
+      motionDarkInk.zoneDelta < 0.06;
 
     if (this.state === 'locked') {
-      if (stationaryChangeConfirmed) {
+      if (stationaryChangeConfirmed || darkInkChangeConfirmed) {
         this.stationaryChangedSamples += 1;
         if (this.stationaryChangedSamples >= 2) {
           this.markCaptured(current);
@@ -453,7 +477,7 @@ export class SceneChangeDetector {
             action: 'auto-pick',
             state: this.state,
             reason: 'question-changed',
-            sceneDelta: Math.max(sceneDelta, stationaryDelta * 0.45),
+            sceneDelta: Math.max(sceneDelta, stationaryDelta * 0.45, darkInk.zoneDelta * 0.6),
             motionDelta,
           };
         }
@@ -461,7 +485,7 @@ export class SceneChangeDetector {
         this.stationaryChangedSamples = 0;
       }
 
-      if (sceneDelta >= this.changeThreshold) {
+      if (sceneDelta >= this.changeThreshold || darkInk.zoneDelta >= 0.24) {
         this.state = 'changing';
         this.stableSamples = 0;
         this.changingSamples = 1;
@@ -469,7 +493,7 @@ export class SceneChangeDetector {
           action: 'wait-motion',
           state: this.state,
           reason: 'scene-changing',
-          sceneDelta,
+          sceneDelta: Math.max(sceneDelta, darkInk.zoneDelta * 0.6),
           motionDelta,
         };
       }
@@ -485,7 +509,7 @@ export class SceneChangeDetector {
 
     // state === 'changing'
     this.changingSamples += 1;
-    if (motionDelta < this.motionThreshold) {
+    if (motionDelta < this.motionThreshold && motionDarkInk.zoneDelta < 0.08) {
       this.stableSamples += 1;
     } else {
       this.stableSamples = 0;
@@ -493,26 +517,34 @@ export class SceneChangeDetector {
 
     const settledByTimeout =
       this.changingSamples >= this.maxChangingSamples &&
-      (sceneDelta >= this.changeThreshold || stationaryChangeConfirmed);
+      (sceneDelta >= this.changeThreshold || stationaryChangeConfirmed || darkInk.zoneDelta >= 0.11);
 
     if (this.stableSamples < this.requiredStableSamples && !settledByTimeout) {
       return {
         action: 'wait-motion',
         state: this.state,
         reason: 'stabilizing',
-        sceneDelta,
+        sceneDelta: Math.max(sceneDelta, darkInk.zoneDelta * 0.6),
         motionDelta,
       };
     }
 
-    // Motion has settled — confirm the scene actually changed from the previous question
-    if (sceneDelta >= this.changeThreshold * 0.85 || stationaryChangeConfirmed) {
+    // Motion has settled — confirm the scene or dark-ink text profile actually changed from previous question
+    if (
+      sceneDelta >= this.changeThreshold * 0.85 ||
+      stationaryChangeConfirmed ||
+      darkInk.zoneDelta >= 0.105
+    ) {
       this.markCaptured(current);
       return {
         action: 'auto-pick',
         state: this.state,
         reason: 'question-changed',
-        sceneDelta: Math.max(sceneDelta, stationaryChangeConfirmed ? stationaryDelta * 0.45 : 0),
+        sceneDelta: Math.max(
+          sceneDelta,
+          stationaryChangeConfirmed ? stationaryDelta * 0.45 : 0,
+          darkInk.zoneDelta * 0.6
+        ),
         motionDelta,
       };
     }

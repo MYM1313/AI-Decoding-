@@ -4,6 +4,7 @@ import {
   buildSignatureFromGrayscale,
   type FrameThumbSignature,
 } from './sceneChangeDetector';
+import { buildDarkInkZonesFromGrayscale } from './darkInkZoneDetector';
 import {
   classifyFrameVisibility,
   computeSmartQuestionCropRect,
@@ -61,9 +62,13 @@ export interface FramePreprocessOptions {
 
 const THUMB_W = 96;
 const THUMB_H = 72;
+const HI_SAMPLE_SCALE = 4;
+const HI_SAMPLE_W = THUMB_W * HI_SAMPLE_SCALE; // 384px
+const HI_SAMPLE_H = THUMB_H * HI_SAMPLE_SCALE; // 288px
 
 let thumbCanvas: HTMLCanvasElement | null = null;
 let thumbCtx: CanvasRenderingContext2D | null = null;
+let hiGrayBuffer: Uint8Array | null = null;
 let ocrCanvas: HTMLCanvasElement | null = null;
 let ocrCtx: CanvasRenderingContext2D | null = null;
 let visionCanvas: HTMLCanvasElement | null = null;
@@ -85,6 +90,7 @@ export function releaseFrameProcessorBuffers(): void {
   }
   thumbCanvas = null;
   thumbCtx = null;
+  hiGrayBuffer = null;
   ocrCanvas = null;
   ocrCtx = null;
   visionCanvas = null;
@@ -109,8 +115,9 @@ export function isVideoElementReady(video: HTMLVideoElement | null): video is HT
 }
 
 /**
- * Samples a 96x72 grayscale signature strictly inside the active scan region
- * for sub-millisecond local scene-change and motion-stability checks.
+ * Samples a 4x sharper 384x288 grayscale frame strictly inside the active scan region
+ * in a single readback pass, returning both the 96x72 motion thumbnail and the
+ * watermark-resistant Dark-Ink multi-zone signature (Header Question-# + Middle Text/Options + Row Widths).
  */
 export function sampleVideoSignature(
   video: HTMLVideoElement,
@@ -122,11 +129,15 @@ export function sampleVideoSignature(
 
   if (!thumbCanvas) {
     thumbCanvas = document.createElement('canvas');
-    thumbCanvas.width = THUMB_W;
-    thumbCanvas.height = THUMB_H;
+    thumbCanvas.width = HI_SAMPLE_W;
+    thumbCanvas.height = HI_SAMPLE_H;
     thumbCtx = thumbCanvas.getContext('2d', { willReadFrequently: true });
   }
   if (!thumbCtx) return null;
+  if (thumbCanvas.width !== HI_SAMPLE_W || thumbCanvas.height !== HI_SAMPLE_H) {
+    thumbCanvas.width = HI_SAMPLE_W;
+    thumbCanvas.height = HI_SAMPLE_H;
+  }
 
   const rect = mapScanRegionToSourceRect({
     sourceWidth: video.videoWidth,
@@ -138,15 +149,31 @@ export function sampleVideoSignature(
     digitalZoom,
   });
 
-  thumbCtx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, THUMB_W, THUMB_H);
-  const { data } = thumbCtx.getImageData(0, 0, THUMB_W, THUMB_H);
-  const gray = new Uint8Array(THUMB_W * THUMB_H);
+  thumbCtx.imageSmoothingEnabled = true;
+  thumbCtx.imageSmoothingQuality = 'medium';
+  thumbCtx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, HI_SAMPLE_W, HI_SAMPLE_H);
+  const { data } = thumbCtx.getImageData(0, 0, HI_SAMPLE_W, HI_SAMPLE_H);
 
+  if (!hiGrayBuffer || hiGrayBuffer.length !== HI_SAMPLE_W * HI_SAMPLE_H) {
+    hiGrayBuffer = new Uint8Array(HI_SAMPLE_W * HI_SAMPLE_H);
+  }
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    gray[p] = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
+    hiGrayBuffer[p] = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
   }
 
-  return buildSignatureFromGrayscale(gray, THUMB_W, THUMB_H);
+  const gray96 = new Uint8Array(THUMB_W * THUMB_H);
+  for (let ty = 0; ty < THUMB_H; ty++) {
+    const sy = ty * HI_SAMPLE_SCALE + 1;
+    const srcRow = sy * HI_SAMPLE_W;
+    const dstRow = ty * THUMB_W;
+    for (let tx = 0; tx < THUMB_W; tx++) {
+      gray96[dstRow + tx] = hiGrayBuffer[srcRow + tx * HI_SAMPLE_SCALE + 1];
+    }
+  }
+
+  const baseSig = buildSignatureFromGrayscale(gray96, THUMB_W, THUMB_H);
+  const darkInkZones = buildDarkInkZonesFromGrayscale(hiGrayBuffer, HI_SAMPLE_W, HI_SAMPLE_H);
+  return darkInkZones ? { ...baseSig, darkInkZones } : baseSig;
 }
 
 /**
