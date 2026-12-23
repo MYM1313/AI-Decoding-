@@ -7,7 +7,7 @@ import {
   isVideoElementReady,
   type PreparedCanvasFrame,
 } from './frameProcessor';
-import type { AdaptiveEnhanceMetrics } from './scanGeometry';
+import { preprocessRgbaForOcr, type AdaptiveEnhanceMetrics } from './scanGeometry';
 
 export interface FrameCaptureResult {
   imageDataUrl?: string;
@@ -77,6 +77,27 @@ function extractMathAwareTextAndLines(
         let activeChunk: WordChunk | null = null;
         let prevX1 = -1;
 
+        // Estimate normal inter-word spacing on this line so wide fill-in-the-blank
+        // gaps (e.g. "exam ________ lower") become explicit "____" instead of vanishing.
+        const normalGaps: number[] = [];
+        const wordHeights: number[] = [];
+        for (let gi = 0; gi < words.length; gi++) {
+          const wb = words[gi].bbox;
+          if (wb && wb.y1 > wb.y0) wordHeights.push(wb.y1 - wb.y0);
+          if (gi > 0) {
+            const prevWb = words[gi - 1].bbox;
+            if (prevWb && wb) {
+              const g = wb.x0 - prevWb.x1;
+              if (g > 0 && g < wDenom * 0.04) normalGaps.push(g);
+            }
+          }
+        }
+        normalGaps.sort((a, b) => a - b);
+        wordHeights.sort((a, b) => a - b);
+        const medianGap = normalGaps.length > 0 ? normalGaps[Math.floor(normalGaps.length / 2)] : 0;
+        const medianWordH = wordHeights.length > 0 ? wordHeights[Math.floor(wordHeights.length / 2)] : 12;
+        const blankGapMinPx = Math.max(medianWordH * 2.2, medianGap * 4.5, wDenom * 0.025);
+
         for (let wIdx = 0; wIdx < words.length; wIdx++) {
           const word = words[wIdx];
           const symbols = word.symbols ?? [];
@@ -125,10 +146,11 @@ function extractMathAwareTextAndLines(
             activeChunk.tokens.length === 1 &&
             /^(?:[([]?[A-Fa-f][).:\]]?|[1-6][).:\]])$/.test(activeChunk.tokens[0]);
 
+          const gapPx = prevX1 >= 0 ? wx0 - prevX1 : 0;
           const startsNewColumn =
             activeChunk !== null &&
             prevX1 >= 0 &&
-            wx0 - prevX1 > (isBareOptionBadge ? wDenom * 0.28 : columnSplitGapPx);
+            gapPx > (isBareOptionBadge ? wDenom * 0.28 : columnSplitGapPx);
 
           if (!activeChunk || startsNewColumn) {
             if (activeChunk) chunks.push(activeChunk);
@@ -140,6 +162,19 @@ function extractMathAwareTextAndLines(
               y1: wy1,
             };
           } else {
+            const activeTextSoFar = activeChunk.tokens.join(' ');
+            const looksLikeBlankGap =
+              activeChunk.tokens.length >= 2 &&
+              gapPx >= blankGapMinPx &&
+              gapPx < columnSplitGapPx &&
+              !/^question\s+\d+$/i.test(activeTextSoFar) &&
+              !/^(?:select\s+an\s+option|revisit\s+later|clear\s+response|saved:)/i.test(activeTextSoFar) &&
+              !/^(?:revisit|clear|previous|next|saved|\+)/i.test(wordText) &&
+              !/_{2,}/.test(activeChunk.tokens[activeChunk.tokens.length - 1] ?? '') &&
+              !/_{2,}/.test(wordText);
+            if (looksLikeBlankGap) {
+              activeChunk.tokens.push('____');
+            }
             activeChunk.tokens.push(wordText);
             activeChunk.x0 = Math.min(activeChunk.x0, wx0);
             activeChunk.y0 = Math.min(activeChunk.y0, wy0);
@@ -238,6 +273,165 @@ function extractMathAwareTextAndLines(
   };
 }
 
+export interface SplitScreenPaneRects {
+  leftRect: { left: number; top: number; width: number; height: number };
+  rightRect: { left: number; top: number; width: number; height: number };
+}
+
+const SPLIT_SELECT_OPTION_RE = /(?:select|seiect|choose|pick)\s+(?:an\s+)?opti(?:o|0|c)n/i;
+const SPLIT_CLEAR_RESPONSE_RE = /clear\s+respons[ec]/i;
+const SPLIT_REVISIT_RE = /revisit\s+later/i;
+const SPLIT_QUESTION_HDR_RE = /\bquestion\s+\d+\b/i;
+const SPLIT_FOOTER_RE = /(?:mettl|online\s+assessment|country\s+code\s+while\s+dialing|contact\s+us|tact\s+us)/i;
+
+/**
+ * Detects split-screen online-assessment exam portals (e.g. Mettl / CUCET where
+ * left pane holds "Question N" + stem and right pane holds "Select an option" +
+ * unlabeled bordered radio-button option cards) and returns dynamic pixel rectangles
+ * so each pane can be OCR'd with its optimal Tesseract page segmentation mode.
+ */
+export function detectSplitScreenPortalRects(
+  spatialLines: OcrSpatialLine[],
+  rawText: string,
+  frameWidth: number,
+  frameHeight: number,
+  blocks?: Block[] | null,
+  options?: { isTightCropped?: boolean }
+): SplitScreenPaneRects | null {
+  if (frameWidth < 400 || frameHeight < 180) return null;
+  if (frameWidth / frameHeight < 1.15) return null;
+
+  const hasSelect = SPLIT_SELECT_OPTION_RE.test(rawText);
+  const hasClear = SPLIT_CLEAR_RESPONSE_RE.test(rawText);
+  const hasRevisit = SPLIT_REVISIT_RE.test(rawText);
+  const hasQuestionNum = SPLIT_QUESTION_HDR_RE.test(rawText);
+
+  const signalCount =
+    (hasSelect ? 1 : 0) +
+    (hasClear ? 1 : 0) +
+    (hasRevisit ? 1 : 0) +
+    (hasQuestionNum ? 1 : 0);
+
+  if (signalCount < 2 && !(hasSelect && frameWidth / frameHeight >= 1.3)) {
+    return null;
+  }
+
+  // Locate EXACT word-level horizontal boundaries so rows like
+  // "Question 4 ... Revisit Later   Select an option ... Clear Response"
+  // always split right down the center gutter regardless of line merging.
+  let selectWordX0: number | null = null;
+  let revisitWordX1: number | null = null;
+  let clearWordX1: number | null = null;
+  let questionWordX0: number | null = null;
+  const headerWordYs: number[] = [];
+
+  if (blocks && blocks.length > 0) {
+    for (const b of blocks) {
+      for (const p of b.paragraphs ?? []) {
+        for (const l of p.lines ?? []) {
+          const words = l.words ?? [];
+          for (let wi = 0; wi < words.length; wi++) {
+            const wt = (words[wi].text ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+            const nextWt = (words[wi + 1]?.text ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+            const next2Wt = (words[wi + 2]?.text ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+            const wb = words[wi].bbox;
+            if (!wb) continue;
+
+            if (wt === 'question' && /^\d+$/.test(nextWt)) {
+              const nx = wb.x0 / frameWidth;
+              if (nx <= 0.35 && questionWordX0 === null) {
+                questionWordX0 = nx;
+                headerWordYs.push(wb.y0 / frameHeight);
+              }
+            } else if (wt === 'revisit' && nextWt.startsWith('lat')) {
+              const endBox = words[wi + 1]?.bbox ?? wb;
+              const nx1 = endBox.x1 / frameWidth;
+              if (nx1 >= 0.28 && nx1 <= 0.65 && revisitWordX1 === null) {
+                revisitWordX1 = nx1;
+                headerWordYs.push(wb.y0 / frameHeight);
+              }
+            } else if (
+              (wt === 'select' || wt === 'seiect' || wt === 'choose') &&
+              (nextWt === 'an' || nextWt.startsWith('opti')) &&
+              (nextWt.startsWith('opti') || next2Wt.startsWith('opti'))
+            ) {
+              const nx = wb.x0 / frameWidth;
+              if (nx >= 0.34 && nx <= 0.78 && selectWordX0 === null) {
+                selectWordX0 = nx;
+                headerWordYs.push(wb.y0 / frameHeight);
+              }
+            } else if (wt === 'clear' && nextWt.startsWith('respons')) {
+              const endBox = words[wi + 1]?.bbox ?? wb;
+              const nx1 = endBox.x1 / frameWidth;
+              if (nx1 >= 0.55 && nx1 <= 1 && clearWordX1 === null) {
+                clearWordX1 = nx1;
+                headerWordYs.push(wb.y0 / frameHeight);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const footerAnchor = spatialLines.find(
+    (l) => l.bbox && l.bbox.y >= 0.72 && SPLIT_FOOTER_RE.test(l.text)
+  );
+
+  // Split X precisely at midpoint between end of "Revisit Later" and start of "Select an option"
+  let splitNormX = 0.5;
+  if (revisitWordX1 !== null && selectWordX0 !== null && selectWordX0 > revisitWordX1) {
+    splitNormX = (revisitWordX1 + selectWordX0) * 0.5;
+  } else if (selectWordX0 !== null) {
+    splitNormX = selectWordX0 - 0.032;
+  } else if (revisitWordX1 !== null) {
+    splitNormX = revisitWordX1 + 0.032;
+  }
+  splitNormX = Math.max(0.38, Math.min(0.72, splitNormX));
+
+  const isTightCropped = Boolean(options?.isTightCropped);
+  const topNormY = isTightCropped
+    ? 0
+    : headerWordYs.length > 0
+      ? Math.max(0, Math.min(...headerWordYs) - 0.035)
+      : 0.14;
+  const bottomNormY = isTightCropped
+    ? 1
+    : footerAnchor?.bbox
+      ? Math.max(topNormY + 0.35, Math.min(0.98, footerAnchor.bbox.y - 0.015))
+      : 0.90;
+
+  const leftNormX = isTightCropped
+    ? 0
+    : questionWordX0 !== null
+      ? Math.max(0, Math.min(0.22, questionWordX0 - 0.035))
+      : 0.02;
+  const rightNormX = isTightCropped
+    ? 1
+    : clearWordX1 !== null
+      ? Math.max(splitNormX + 0.25, Math.min(1, clearWordX1 + 0.04))
+      : 0.98;
+
+  const left = Math.floor(leftNormX * frameWidth);
+  const splitPx = Math.floor(splitNormX * frameWidth);
+  const rightEndPx = Math.ceil(rightNormX * frameWidth);
+  const top = Math.floor(topNormY * frameHeight);
+  const bottom = Math.ceil(bottomNormY * frameHeight);
+
+  const leftW = splitPx - left;
+  const rightW = rightEndPx - splitPx;
+  const paneH = bottom - top;
+
+  if (leftW < 100 || rightW < 100 || paneH < 80) {
+    return null;
+  }
+
+  return {
+    leftRect: { left, top, width: leftW, height: paneH },
+    rightRect: { left: splitPx, top, width: rightW, height: paneH },
+  };
+}
+
 /**
  * Persistent local browser OCR pipeline using a single reused Tesseract.js
  * Web Worker and offscreen canvas preprocessing.
@@ -278,7 +472,7 @@ export class LocalVisionPipeline {
             throw new Error('OCR worker disposed during initialization.');
           }
           await w.setParameters({
-            tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+            tessedit_pageseg_mode: PSM.AUTO,
             preserve_interword_spaces: '1',
             user_defined_dpi: '300',
           });
@@ -369,9 +563,80 @@ export class LocalVisionPipeline {
     }
   }
 
+  /**
+   * Runs local OCR on an already de-watermarked, tightly cropped data URL with
+   * generous pure-white border padding so edge glyphs ("has", "Question 4") never clip.
+   */
+  async recognizeCleanedDataUrl(
+    dataUrl: string,
+    minConfidence: number
+  ): Promise<FrameCaptureResult> {
+    if (this.disposed) {
+      throw new Error('OCR pipeline is not active.');
+    }
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode cleaned image for OCR.'));
+      el.src = dataUrl;
+    });
+
+    const natW = img.naturalWidth;
+    const natH = img.naturalHeight;
+    if (natW <= 0 || natH <= 0) {
+      throw new Error('Cleaned image has invalid dimensions.');
+    }
+
+    const pad = 20;
+    const scale = natW < 900 ? Math.min(1.6, 1100 / Math.max(natW, natH)) : 1;
+    const drawW = Math.max(1, Math.round(natW * scale));
+    const drawH = Math.max(1, Math.round(natH * scale));
+    const width = drawW + pad * 2;
+    const height = drawH + pad * 2;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('Canvas 2D context is unavailable for cleaned OCR.');
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, natW, natH, pad, pad, drawW, drawH);
+
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const metrics = preprocessRgbaForOcr(imageData.data, width, height);
+    if (!metrics.isBlankFrame) {
+      ctx.putImageData(imageData, 0, 0);
+    }
+
+    const prepared: PreparedCanvasFrame = {
+      canvas,
+      width,
+      height,
+      isBlankFrame: metrics.isBlankFrame,
+      metrics,
+      meanLuminance: metrics.meanLuminance,
+      contrastStdDev: metrics.contrastStdDev,
+    };
+
+    try {
+      return await this.runOcrOnPreparedFrame(prepared, minConfidence, true);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
   private async runOcrOnPreparedFrame(
     prepared: PreparedCanvasFrame,
-    minConfidence: number
+    minConfidence: number,
+    isTightCropped = false
   ): Promise<FrameCaptureResult> {
     if (prepared.isBlankFrame || prepared.width <= 0 || prepared.height <= 0) {
       const emptyParsed = parseMcqFromOcr('', 0, minConfidence);
@@ -425,14 +690,116 @@ export class LocalVisionPipeline {
         if (timeoutHandle) clearTimeout(timeoutHandle);
       }
 
-      const fallbackRaw = (result.data.text ?? '').trim();
-      const { rawText, spatialLines } = extractMathAwareTextAndLines(
+      let fallbackRaw = (result.data.text ?? '').trim();
+      let { rawText, spatialLines } = extractMathAwareTextAndLines(
         result.data.blocks,
         fallbackRaw,
         prepared.width,
         prepared.height
       );
-      const ocrConfidence = Math.max(0, Math.min(1, (result.data.confidence ?? 0) / 100));
+      let ocrConfidence = Math.max(0, Math.min(1, (result.data.confidence ?? 0) / 100));
+
+      // Split-screen online-assessment portal detector (e.g. Mettl / CUCET):
+      // Left pane has "Question N" + stem (and optional "Revisit Later");
+      // Right pane has "Select an option" + "Clear Response" + unlabeled bordered radio cards.
+      // Running PSM.AUTO on the left pane and PSM.SPARSE_TEXT on the right pane avoids
+      // merging columns, drops radio-circle icon noise, and boosts accuracy to ~90%+.
+      const splitLayout = detectSplitScreenPortalRects(
+        spatialLines,
+        rawText,
+        prepared.width,
+        prepared.height,
+        result.data.blocks,
+        { isTightCropped }
+      );
+      if (splitLayout && this.worker && !this.disposed) {
+        try {
+          const leftResult = await this.worker.recognize(
+            imageDataUrl,
+            { rectangle: splitLayout.leftRect },
+            { text: true, blocks: true }
+          );
+          await this.worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+          const rightResult = await this.worker.recognize(
+            imageDataUrl,
+            { rectangle: splitLayout.rightRect },
+            { text: true, blocks: true }
+          );
+
+          const leftExtracted = extractMathAwareTextAndLines(
+            leftResult.data.blocks,
+            (leftResult.data.text ?? '').trim(),
+            splitLayout.leftRect.width,
+            splitLayout.leftRect.height
+          );
+          const rightExtracted = extractMathAwareTextAndLines(
+            rightResult.data.blocks,
+            (rightResult.data.text ?? '').trim(),
+            splitLayout.rightRect.width,
+            splitLayout.rightRect.height
+          );
+
+          // Remap pane-local bounding boxes back to full-frame normalized coordinates
+          const remapPaneLines = (
+            lines: OcrSpatialLine[],
+            rect: { left: number; top: number; width: number; height: number }
+          ): OcrSpatialLine[] =>
+            lines.map((line) => ({
+              ...line,
+              bbox: line.bbox
+                ? {
+                    x: (rect.left + line.bbox.x * rect.width) / prepared.width,
+                    y: (rect.top + line.bbox.y * rect.height) / prepared.height,
+                    width: (line.bbox.width * rect.width) / prepared.width,
+                    height: (line.bbox.height * rect.height) / prepared.height,
+                  }
+                : undefined,
+            }));
+
+          const leftText = leftExtracted.rawText.trim();
+          const rightText = rightExtracted.rawText.trim();
+          if (leftText.length >= 10 && rightText.length >= 4) {
+            const leftLines = remapPaneLines(
+              leftExtracted.spatialLines.length > 0
+                ? leftExtracted.spatialLines
+                : leftText.split(/\r?\n/).map((t) => ({ text: t.trim() })).filter((l) => l.text),
+              splitLayout.leftRect
+            );
+            const rightLinesRaw = remapPaneLines(
+              rightExtracted.spatialLines.length > 0
+                ? rightExtracted.spatialLines
+                : rightText.split(/\r?\n/).map((t) => ({ text: t.trim() })).filter((l) => l.text),
+              splitLayout.rightRect
+            );
+            const hasSelectHeader = rightLinesRaw.some((l) =>
+              /(?:select|seiect|choose|pick)\s+(?:an\s+)?opti(?:o|0|c)n/i.test(l.text)
+            );
+            const rightLines = hasSelectHeader
+              ? rightLinesRaw
+              : [{ text: 'Select an option' }, ...rightLinesRaw];
+
+            // Keep left pane strictly BEFORE right pane (never row-cluster across the center gutter)
+            spatialLines = [...leftLines, ...rightLines];
+            rawText = spatialLines.map((l) => l.text).join('\n').trim();
+            fallbackRaw = rawText;
+
+            const leftConf = Math.max(0, Math.min(1, (leftResult.data.confidence ?? 0) / 100));
+            const rightConf = Math.max(0, Math.min(1, (rightResult.data.confidence ?? 0) / 100));
+            ocrConfidence = Number(((leftConf + rightConf) * 0.5).toFixed(2));
+          }
+        } catch (splitErr) {
+          devWarn('ocr-split-pane-fallback', {
+            message: splitErr instanceof Error ? splitErr.message : String(splitErr),
+          });
+        } finally {
+          if (this.worker && !this.disposed) {
+            await this.worker
+              .setParameters({ tessedit_pageseg_mode: PSM.AUTO })
+              .catch(() => undefined);
+          }
+        }
+      }
+
       const parsed = parseMcqFromOcr(rawText, ocrConfidence, minConfidence, spatialLines);
 
       const ocrProvesLegible =

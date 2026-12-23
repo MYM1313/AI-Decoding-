@@ -1071,6 +1071,7 @@ export interface AdvancedMathVerificationResult {
     | 'vector-dot-product'
     | 'unit-conversion'
     | 'combinatorics'
+    | 'english-grammar'
     | 'no-solution'
     | 'ambiguous-precedence';
   numericValue?: number;
@@ -1772,27 +1773,70 @@ function trySolveUnitConversion(questionText: string): AdvancedMathVerificationR
   };
 }
 
+const QUANT_DOMAIN_WORDS_RE =
+  /\b(?:quadratic|polynomial|trigonometry|calculus|integral|derivative|determinant|matrix|matrices|logarithm|combinatorics|permutation|combination|probability|hypotenuse|pythagorean|binomial|eigenvalue|asymptote|arithmetic\s+progression|geometric\s+progression|compound\s+interest|simple\s+interest)\b/i;
+
+const QUANT_NUMERIC_PROBLEM_RE =
+  /(?=.*\d).*\b(?:speed|velocity|km\/h|m\/s|interest|profit|loss|discount|ratio|proportion|probability|radius|diameter|circumference|hypotenuse|triangle|circle|volume|perimeter|lcm|hcf|remainder|divisible|factorial|upstream|downstream|cistern)\b/i;
+
+export function isMathOrSymbolicComplex(
+  question: string,
+  options: string[] = []
+): boolean {
+  if (
+    /[∫∑∏∂∇√∛]|d\s*\/\s*d[a-z]|det\s*\(|\[\[|;|\^[2-9]|[²³]|(?:\b(?:sin|cos|tan|csc|sec|cot|log|ln|lim|comb|perm|arctan|arcsin|arccos)\s*\()/i.test(
+      question
+    ) ||
+    QUANT_DOMAIN_WORDS_RE.test(question) ||
+    QUANT_NUMERIC_PROBLEM_RE.test(question) ||
+    options.some((o) => /\bor\b|,\s*[a-z]\s*=/i.test(o))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function classifyQuestionComplexity(
   question: string,
   options: string[]
 ): 'simple' | 'moderate' | 'complex' {
   if (
-    /[∫∑]|d\s*\/\s*d[a-z]|det\s*\(|\[\[|;|\^2|²|\b(?:comb|perm|C\(|P\(|log|arctan|arcsin|arccos)\b/i.test(
-      question
-    ) ||
+    isMathOrSymbolicComplex(question, options) ||
     /\b(?:NOT|EXCEPT|INCORRECT|FALSE|MUST\s+BE\s+TRUE|ALL\s+.+\s+ARE)\b/i.test(question) ||
-    options.some((o) => /\bor\b|,\s*[a-z]\s*=/i.test(o))
+    /(?<!\bat\s)\bLEAST\b/i.test(question)
   ) {
     return 'complex';
   }
   if (
     /convert|⟨|≤|≥|\||\d+\s+\d+\/\d+|%|=|\b(?:at\s+least|at\s+most|more\s+than|less\s+than|total)\b/i.test(
       question
-    )
+    ) ||
+    question.trim().length > 220 ||
+    (question.match(/[.!?]/g)?.length ?? 0) >= 3
   ) {
     return 'moderate';
   }
   return 'simple';
+}
+
+export type DynamicAiRoutingTier = 'fast-easy' | 'balanced-moderate' | 'deep-math';
+
+export function classifyAiRoutingTier(input: {
+  question?: string;
+  options?: string[];
+  hasImage?: boolean;
+  looksMultiQuestion?: boolean;
+}): DynamicAiRoutingTier {
+  if (input.looksMultiQuestion) return 'deep-math';
+  const cleanQuestion = (input.question ?? '').trim();
+  const options = input.options ?? [];
+  if (!cleanQuestion) {
+    return 'balanced-moderate';
+  }
+  const complexity = classifyQuestionComplexity(cleanQuestion, options);
+  if (complexity === 'complex') return 'deep-math';
+  if (complexity === 'simple') return 'fast-easy';
+  return 'balanced-moderate';
 }
 
 export function tryVerifyAdvancedMathOrLogic(
@@ -2457,9 +2501,220 @@ export interface DeterministicFastPathResult {
 const RISKY_VISUAL_MATH_RE =
   /[∫∑∏∂∇]|d\s*\/\s*d[a-z]|\[\[|\blog_|\b[a-z]\d+\b|\d+\s+\d+\/\d+/i;
 
+const GRAMMAR_VERB_WORDS = new Set([
+  'is',
+  'am',
+  'are',
+  'was',
+  'were',
+  'has',
+  'have',
+  'had',
+  'do',
+  'does',
+  'did',
+]);
+
+const GRAMMAR_CORE_AGREEMENT_WORDS = new Set([
+  'is',
+  'am',
+  'are',
+  'was',
+  'were',
+  'has',
+  'have',
+  'do',
+  'does',
+]);
+
+const GRAMMAR_COPULA_ADJECTIVE_RE =
+  /^(?:lower|higher|greater|smaller|larger|better|worse|bigger|faster|slower|taller|shorter|older|younger|happy|sad|glad|sorry|ready|able|absent|present|late|early|busy|free|good|bad|easy|hard|difficult|important|true|false|available|possible|correct|wrong|tired|hungry|thirsty|cold|hot|tall|short|big|small|very|quite|too|so|not|always|never|in|on|at|from|here|there|home|away|out|up|down)\b/i;
+
+const GRAMMAR_NON_PARTICIPLE_ING_RE =
+  /^(?:something|nothing|anything|everything|during|morning|evening|spring|king|ring|wing|thing|bring|sing|string)\b/i;
+
+/**
+ * Strictly guarded zero-guess deterministic solver for indisputable English subject-verb
+ * fill-in-the-blank MCQs (e.g., "I ____", "She ____", "The number of ... ____ lower than expected.").
+ * Returns null whenever tense, aspect, subjunctive mood, or complement could be ambiguous so
+ * the AI tier handles anything nuanced.
+ */
+function trySolveDeterministicGrammarFastPath(
+  question: string,
+  sortedOptions: string[]
+): { code: string; rawBody: string; checksPerformed: string[] } | null {
+  if (sortedOptions.length < 2 || sortedOptions.length > 6) return null;
+
+  const clean = question
+    .replace(/^(?:q(?:uestion)?\s*\.?\s*\d+\s*[.:)\-]?\s*|\d+[).]\s+)/i, '')
+    .trim();
+  if (!clean || clean.length > 180) return null;
+
+  const blankMatches = clean.match(/_{2,}|\.{3,}/g);
+  if (!blankMatches || blankMatches.length !== 1) return null;
+
+  if (
+    /\b(?:if|wish|unless|suppose|were\s+to|as\s+though|as\s+if|neither\b.*\bnor|either\b.*\bor|not\s+only\b.*\bbut|one\s+of\s+the\b.*\bwho|none\s+of|half\s+of|most\s+of|some\s+of|all\s+of|there\s+_{2,}|here\s+_{2,}|as\s+well\s+as|along\s+with|together\s+with)\b/i.test(
+      clean
+    )
+  ) {
+    return null;
+  }
+
+  const blankIdx = clean.search(/_{2,}|\.{3,}/);
+  const blankMatch = /(?:_{2,}|\.{3,})/.exec(clean);
+  if (blankIdx < 0 || !blankMatch) return null;
+
+  const beforeBlank = clean
+    .slice(0, blankIdx)
+    .replace(/["'“”‘’]/g, '')
+    .trim();
+  const afterBlank = clean
+    .slice(blankIdx + blankMatch[0].length)
+    .replace(/^[,;:]+/, '')
+    .trim();
+  if (!beforeBlank) return null;
+
+  if (/\b(?:to|not|will|would|can|could|shall|should|may|might|must)$/i.test(beforeBlank)) {
+    return null;
+  }
+
+  const parsedOpts = sortedOptions.map((opt, idx) => {
+    const info = parseOptionLabelAndBody(opt);
+    const bodyClean = (info.body || opt.trim())
+      .trim()
+      .replace(/[.!?]+$/, '')
+      .trim();
+    const lower = bodyClean.toLowerCase();
+    const isNone = /^(?:none\s+of\s+the\s+above|none\s+of\s+these|none)$/i.test(lower);
+    return {
+      code: info.code ?? (idx < 6 ? String.fromCharCode(65 + idx) : ''),
+      rawBody: info.body || opt.trim(),
+      lower,
+      isNone,
+    };
+  });
+
+  if (parsedOpts.some((o) => !o.code || (!o.isNone && !GRAMMAR_VERB_WORDS.has(o.lower)))) {
+    return null;
+  }
+  const coreVerbCount = parsedOpts.filter((o) => GRAMMAR_CORE_AGREEMENT_WORDS.has(o.lower)).length;
+  if (coreVerbCount < 2) return null;
+
+  // Determine strict grammatical subject person/number
+  let subjectKind: '1sg' | '3sg' | 'pl' | null = null;
+  if (/^the\s+number\s+of\b/i.test(beforeBlank)) {
+    subjectKind = '3sg';
+  } else if (/^a\s+number\s+of\b/i.test(beforeBlank)) {
+    subjectKind = 'pl';
+  } else if (/^i$/i.test(beforeBlank)) {
+    subjectKind = '1sg';
+  } else if (
+    /^(?:he|she|it|everyone|everybody|someone|somebody|anyone|anybody|no\s+one|nobody|everything|nothing|something)$/i.test(
+      beforeBlank
+    )
+  ) {
+    subjectKind = '3sg';
+  } else if (/^(?:we|they|you)$/i.test(beforeBlank)) {
+    subjectKind = 'pl';
+  }
+  if (!subjectKind) return null;
+
+  const afterFirstWord = (afterBlank.split(/\s+/)[0] ?? '').toLowerCase();
+  const afterIsIngParticiple =
+    /^[a-z]{3,}ing$/i.test(afterFirstWord) && !GRAMMAR_NON_PARTICIPLE_ING_RE.test(afterFirstWord);
+  const afterNeedsCopulaBe =
+    afterIsIngParticiple || GRAMMAR_COPULA_ADJECTIVE_RE.test(afterBlank);
+
+  // Tense conflict guard: if both present and past matching forms exist without explicit tense certainty, defer to AI
+  const presentMap: Record<'1sg' | '3sg' | 'pl', string> = {
+    '1sg': 'am',
+    '3sg': 'is',
+    pl: 'are',
+  };
+  const pastMap: Record<'1sg' | '3sg' | 'pl', string> = {
+    '1sg': 'was',
+    '3sg': 'was',
+    pl: 'were',
+  };
+  const haveMap: Record<'1sg' | '3sg' | 'pl', string> = {
+    '1sg': 'have',
+    '3sg': 'has',
+    pl: 'have',
+  };
+  const doMap: Record<'1sg' | '3sg' | 'pl', string> = {
+    '1sg': 'do',
+    '3sg': 'does',
+    pl: 'do',
+  };
+
+  const optWords = new Set(parsedOpts.map((o) => o.lower));
+  const hasBeOptions =
+    optWords.has('is') ||
+    optWords.has('am') ||
+    optWords.has('are') ||
+    optWords.has('was') ||
+    optWords.has('were');
+  const hasPresentBe = optWords.has('is') || optWords.has('am') || optWords.has('are');
+  const hasPastBe = optWords.has('was') || optWords.has('were');
+
+  // Never guess between present vs past when both valid forms exist (e.g. "is" and "was")
+  if (
+    hasPresentBe &&
+    hasPastBe &&
+    optWords.has(presentMap[subjectKind]) &&
+    optWords.has(pastMap[subjectKind])
+  ) {
+    return null;
+  }
+
+  // If options mix families ("is" + "has" or "is" + "does"), only resolve locally when predicate clearly demands copula "be"
+  const hasHaveForSubject = optWords.has(haveMap[subjectKind]);
+  const hasDoForSubject = optWords.has(doMap[subjectKind]);
+  const hasBeForSubject =
+    optWords.has(presentMap[subjectKind]) || optWords.has(pastMap[subjectKind]);
+
+  if (hasBeForSubject && (hasHaveForSubject || hasDoForSubject) && !afterNeedsCopulaBe) {
+    return null;
+  }
+  if ((hasHaveForSubject || hasDoForSubject) && hasBeOptions && !afterNeedsCopulaBe) {
+    return null;
+  }
+
+  const allowedVerbs = new Set<string>();
+  if (hasBeForSubject && afterNeedsCopulaBe) {
+    if (optWords.has(presentMap[subjectKind])) allowedVerbs.add(presentMap[subjectKind]);
+    if (optWords.has(pastMap[subjectKind])) allowedVerbs.add(pastMap[subjectKind]);
+  } else if (hasBeForSubject && !hasHaveForSubject && !hasDoForSubject) {
+    if (optWords.has(presentMap[subjectKind])) allowedVerbs.add(presentMap[subjectKind]);
+    if (optWords.has(pastMap[subjectKind])) allowedVerbs.add(pastMap[subjectKind]);
+  } else if (hasHaveForSubject && !hasBeOptions && !hasDoForSubject) {
+    allowedVerbs.add(haveMap[subjectKind]);
+  } else if (hasDoForSubject && !hasBeOptions && !hasHaveForSubject) {
+    allowedVerbs.add(doMap[subjectKind]);
+  } else {
+    return null;
+  }
+
+  const matching = parsedOpts.filter((o) => allowedVerbs.has(o.lower));
+  if (matching.length !== 1) return null;
+
+  return {
+    code: matching[0].code,
+    rawBody: matching[0].rawBody,
+    checksPerformed: [
+      `Deterministic subject-verb agreement check (${subjectKind} -> "${matching[0].rawBody}")`,
+      afterNeedsCopulaBe
+        ? 'Predicate complement & auxiliary compatibility check'
+        : 'Single-option grammatical agreement check',
+    ],
+  };
+}
+
 /**
  * Instant, 100% independently verified fast-path solver for unambiguous deterministic questions
- * (arithmetic, percentages, linear equations, unit conversions, quadratics, 2x2 systems, etc.).
+ * (arithmetic, percentages, linear equations, unit conversions, quadratics, 2x2 systems, and
+ * indisputable textbook English subject-verb fill-in-the-blanks).
  * Returns null whenever any context, symbol clarity, option match, or verification check is uncertain
  * so those cases flow seamlessly to Vision / AI + full verification.
  */
@@ -2504,28 +2759,42 @@ export function trySolveDeterministicFastPath(
   // Require at least 2 independent checks even on simple fast-path questions
   const verifyComplexity = baseComplexity === 'simple' ? 'moderate' : baseComplexity;
   const adv = tryVerifyAdvancedMathOrLogic(question, verifyComplexity);
-  if (!adv || adv.kind === 'ambiguous-precedence') return null;
 
   let correctOption = 'N/A';
-  let answer = adv.formattedValue;
+  let answer = '';
+  let solverKind: AdvancedMathVerificationResult['kind'] = 'arithmetic';
+  let extraGrammarChecks: string[] = [];
 
-  if (sortedOptions.length >= 2) {
-    const parsedOpts = sortedOptions.map((opt, idx) => {
-      const info = parseOptionLabelAndBody(opt);
-      return {
-        code: info.code ?? (idx < 6 ? String.fromCharCode(65 + idx) : ''),
-        rawBody: info.body || opt.trim(),
-        raw: opt,
-      };
-    });
+  if (adv) {
+    if (adv.kind === 'ambiguous-precedence') return null;
+    solverKind = adv.kind;
+    answer = adv.formattedValue;
 
-    const matchingOpts = parsedOpts.filter((o) => doesOptionMatchAdvancedResult(o.rawBody, adv));
-    // Require exactly ONE unambiguous matching option as an independent checksum
-    if (matchingOpts.length !== 1 || !matchingOpts[0].code) {
-      return null;
+    if (sortedOptions.length >= 2) {
+      const parsedOpts = sortedOptions.map((opt, idx) => {
+        const info = parseOptionLabelAndBody(opt);
+        return {
+          code: info.code ?? (idx < 6 ? String.fromCharCode(65 + idx) : ''),
+          rawBody: info.body || opt.trim(),
+          raw: opt,
+        };
+      });
+
+      const matchingOpts = parsedOpts.filter((o) => doesOptionMatchAdvancedResult(o.rawBody, adv));
+      // Require exactly ONE unambiguous matching option as an independent checksum
+      if (matchingOpts.length !== 1 || !matchingOpts[0].code) {
+        return null;
+      }
+      correctOption = matchingOpts[0].code;
+      answer = matchingOpts[0].rawBody;
     }
-    correctOption = matchingOpts[0].code;
-    answer = matchingOpts[0].rawBody;
+  } else {
+    const grammarMatch = trySolveDeterministicGrammarFastPath(question, sortedOptions);
+    if (!grammarMatch) return null;
+    solverKind = 'english-grammar';
+    correctOption = grammarMatch.code;
+    answer = grammarMatch.rawBody;
+    extraGrammarChecks = grammarMatch.checksPerformed;
   }
 
   const explanation = '';
@@ -2553,6 +2822,10 @@ export function trySolveDeterministicFastPath(
     return null;
   }
 
+  const mergedChecks = Array.from(
+    new Set([...verified.verification.checksPerformed, ...extraGrammarChecks])
+  );
+
   return {
     hasQuestion: true,
     question,
@@ -2566,8 +2839,9 @@ export function trySolveDeterministicFastPath(
     verification: {
       ...verified.verification,
       complexity: baseComplexity,
+      checksPerformed: mergedChecks,
     },
-    solverKind: adv.kind,
+    solverKind,
   };
 }
 

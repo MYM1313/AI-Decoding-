@@ -1,6 +1,8 @@
-import type { VerificationSummary } from '../src/types/study.ts';
+import type { RoutingTier, VerificationSummary } from '../src/types/study.ts';
 import {
+  classifyAiRoutingTier,
   classifyQuestionComplexity,
+  isMathOrSymbolicComplex,
   parseOptionLabelAndBody,
   reconcileSourceOptions,
   sortOptionsChronologically,
@@ -52,6 +54,7 @@ export interface AnalyzeResponsePayload {
   items?: SolvedQuestionItemPayload[];
   verification?: VerificationSummary;
   provider?: 'nararouter' | 'local-fast-path';
+  routingTier?: RoutingTier;
   apiKeyId?: string;
   apiKeyLabel?: string;
   modelUsed?: string;
@@ -62,6 +65,8 @@ export interface NaraRouterRuntimeConfig {
   baseUrl: string;
   model: string;
   visionModel: string;
+  fastModel?: string;
+  reasoningModel?: string;
   fallbackModel?: string;
   timeoutMs: number;
   rpmLimit: number;
@@ -70,6 +75,8 @@ export interface NaraRouterRuntimeConfig {
 export const DEFAULT_NARAROUTER_BASE_URL = 'https://router.bynara.id/v1';
 export const DEFAULT_NARAROUTER_MODEL = 'glm-5.3-flash-free';
 export const DEFAULT_NARAROUTER_VISION_MODEL = 'glm-5.3-flash-free';
+export const DEFAULT_NARAROUTER_FAST_MODEL = 'glm-5.3-flash-free';
+export const DEFAULT_NARAROUTER_REASONING_MODEL = 'glm-5.3-flash-free';
 export const DEFAULT_NARAROUTER_FALLBACK_MODEL = 'mistral-medium-free';
 export const DEFAULT_NARAROUTER_TIMEOUT_MS = 26000;
 export const MAX_NARAROUTER_TIMEOUT_MS = 32000;
@@ -202,6 +209,38 @@ export function getNaraRouterConfig(
         : DEFAULT_NARAROUTER_VISION_MODEL
       : rawVisionModel;
 
+  const rawFastModel = env.NARAROUTER_FAST_MODEL;
+  let fastModel: string | undefined;
+  if (rawFastModel === undefined) {
+    fastModel =
+      !rawModel || model === DEFAULT_NARAROUTER_MODEL
+        ? DEFAULT_NARAROUTER_FAST_MODEL
+        : model;
+  } else {
+    const trimmedFast = rawFastModel.trim();
+    fastModel =
+      !trimmedFast || trimmedFast.toLowerCase() === 'none' || /^https?:\/\//i.test(trimmedFast)
+        ? undefined
+        : trimmedFast;
+  }
+
+  const rawReasoningModel = env.NARAROUTER_REASONING_MODEL;
+  let reasoningModel: string | undefined;
+  if (rawReasoningModel === undefined) {
+    reasoningModel =
+      !rawModel || model === DEFAULT_NARAROUTER_MODEL
+        ? DEFAULT_NARAROUTER_REASONING_MODEL
+        : model;
+  } else {
+    const trimmedReason = rawReasoningModel.trim();
+    reasoningModel =
+      !trimmedReason ||
+      trimmedReason.toLowerCase() === 'none' ||
+      /^https?:\/\//i.test(trimmedReason)
+        ? undefined
+        : trimmedReason;
+  }
+
   const rawFallbackModel = env.NARAROUTER_FALLBACK_MODEL;
   let fallbackModel: string | undefined;
   if (rawFallbackModel === undefined) {
@@ -225,6 +264,8 @@ export function getNaraRouterConfig(
     baseUrl,
     model,
     visionModel,
+    ...(fastModel ? { fastModel } : {}),
+    ...(reasoningModel ? { reasoningModel } : {}),
     ...(fallbackModel ? { fallbackModel } : {}),
     timeoutMs,
     rpmLimit,
@@ -260,6 +301,16 @@ export function extractRetryAfterSec(
   return undefined;
 }
 
+const FAST_SYSTEM_PROMPT = [
+  'Fast academic question solver. Output strict JSON only, no markdown fences:',
+  '{"hasQuestion":boolean,"question":string,"options":string[],"correctOption":string,"answer":string,"confidence":number,"ambiguity":string,"isIncomplete":boolean}',
+  'Rules:',
+  '- Silently verify wording, grammar/subject-verb agreement, and exact option match before outputting JSON.',
+  '- Do NOT generate any explanation or reasoning prose.',
+  '- Always pick the single best correctOption (A-F or 1-6) and copy its exact text into answer whenever options exist, even at low confidence (0.01-0.35). Never output "N/A" when options are visible.',
+  '- Preserve question wording and option order verbatim; use "" for ambiguity when clear.',
+].join('\n');
+
 const SYSTEM_PROMPT = [
   'Academic practice-question solver & OCR parser. Output strict JSON only, no markdown fences:',
   '{"hasQuestion":boolean,"question":string,"options":string[],"correctOption":string,"answer":string,"confidence":number,"ambiguity":string,"isIncomplete":boolean,"items":[{"question":string,"options":string[],"correctOption":string,"answer":string}]}',
@@ -267,12 +318,16 @@ const SYSTEM_PROMPT = [
   '- Silently verify across multiple passes before outputting JSON: (1) re-read the full question, options, and negations (NOT/EXCEPT/FALSE/LEAST); (2) solve independently from scratch, checking signs, units, precedence, and edge cases; (3) eliminate wrong distractors and verify by substitution or dimensional check; (4) confirm correctOption letter/number matches the exact option text copied into answer.',
   '- Do NOT generate any explanation or reasoning prose.',
   '- Ignore headers, marks (+4/-1), question IDs, browser/UI chrome, and solved answers.',
+  '- Ignore ALL repeating diagonal, tilted, or semi-transparent watermark stamps (student names, roll/ID/phone numbers, emails, logos, or tiled background text overlapping the question or options). Never transcribe watermark text into question or options; focus 100% on the dark horizontal question and answer options.',
+  '- Split-screen online exam portals (left pane "Question N" + stem, right pane "Select an option" + unlabeled radio-button cards): ignore top exam title/timer/saved/Finish Assessment bar, palette numbers, Revisit Later, Select an option, Clear Response, Previous/Next, and footer/contact/phone lines. Keep the visible question number prefix (e.g. "Question 4: ") in "question", assign the unlabeled right-pane options A, B, C, D (top-to-bottom) in exact order, copy the exact option text into answer, and double-check grammar/subject-verb agreement on fill-in-the-blank stems (treat "____" or blank gaps as the missing word).',
   '- Preserve wording, math signs (+,-,×,÷,=,≠,<,>,≤,≥,±), exponents, subscripts, fractions, and option order/labels (A-F or 1-6) verbatim.',
   '- 1 question: omit "items". 1 full + 1 cut fragment: solve only the full one. 2 complete questions: solve both in "items".',
   '- Always pick the single best correctOption (A-F or 1-6) and exact matching answer whenever options exist, EVEN at very low confidence (0.01-0.35). Never output correctOption="N/A" when options are visible.',
   '- Missing figure/passage, cut text, or blurry/ambiguous symbols (O/0, l/1, 6÷2(1+2)): still output your best option & answer, and set isIncomplete=true, honest low confidence (<=0.35), and brief ambiguity note. Use "" for ambiguity when clear.',
   '- Unreadable/blank/no question: hasQuestion=false, question="", options=[], correctOption="N/A", answer="Your question is not visible. Please move to the next question.", confidence=0.',
 ].join('\n');
+
+const DEEP_MATH_SYSTEM_PROMPT = `${SYSTEM_PROMPT}\n- Complex quantitative/logic mode: silently verify every algebraic step, sign, unit conversion, and boundary case, and substitute your chosen answer back into the question before outputting JSON.`;
 
 export interface ChatCompletionRequestBody {
   model: string;
@@ -334,59 +389,112 @@ export function extractRealUsage(
   };
 }
 
+export function selectModelForRoutingTier(
+  routingTier: Exclude<RoutingTier, 'instant-local'>,
+  hasImage: boolean,
+  config: Pick<NaraRouterRuntimeConfig, 'model' | 'visionModel' | 'fastModel' | 'reasoningModel'>
+): string {
+  if (routingTier === 'fast-easy' && !hasImage) {
+    return config.fastModel || config.model;
+  }
+  if (routingTier === 'deep-math') {
+    return config.reasoningModel || (hasImage ? config.visionModel || config.model : config.model);
+  }
+  return hasImage ? config.visionModel || config.model : config.model;
+}
+
 export function buildNaraRouterChatPayload(
   payload: AnalyzeRequestPayload,
-  config: Pick<NaraRouterRuntimeConfig, 'model' | 'visionModel'>,
+  config: Pick<NaraRouterRuntimeConfig, 'model' | 'visionModel' | 'fastModel' | 'reasoningModel'>,
   modelOverride?: string
-): { body: ChatCompletionRequestBody; hasImage: boolean; selectedModel: string } {
+): {
+  body: ChatCompletionRequestBody;
+  hasImage: boolean;
+  selectedModel: string;
+  routingTier: Exclude<RoutingTier, 'instant-local'>;
+} {
   const hasImage = Boolean(payload.imageBase64 && payload.mimeType);
-  const selectedModel =
-    modelOverride || (hasImage ? config.visionModel || config.model : config.model);
   const looksMultiQuestion =
     /\bQ2[.:]/i.test(payload.question ?? '') ||
     (payload.options ?? []).some((opt) => /^\[Q2\]/i.test(opt));
 
   const cleanQuestion = (payload.question?.trim() || payload.recognizedText?.trim() || '');
   const options = payload.options ?? [];
-  const complexity =
+  const routingTier = classifyAiRoutingTier({
+    question: cleanQuestion,
+    options,
+    hasImage,
+    looksMultiQuestion,
+  });
+  const selectedModel =
+    modelOverride || selectModelForRoutingTier(routingTier, hasImage, config);
+
+  const isMathComplex =
     !hasImage && !looksMultiQuestion && cleanQuestion
-      ? classifyQuestionComplexity(cleanQuestion, options)
-      : 'moderate';
+      ? isMathOrSymbolicComplex(cleanQuestion, options)
+      : false;
 
   const inputChars = cleanQuestion.length + options.join(' ').length;
   const echoTokenEstimate = Math.ceil(inputChars / 2.2);
 
-  const simpleDefaultTokens =
+  const fastEasyDefaultTokens =
     inputChars <= 160
-      ? Math.min(200, Math.max(120, echoTokenEstimate + 75))
-      : Math.min(720, Math.max(180, echoTokenEstimate + 120));
+      ? Math.min(160, Math.max(96, echoTokenEstimate + 55))
+      : Math.min(520, Math.max(160, echoTokenEstimate + 95));
   const moderateDefaultTokens =
     inputChars <= 160
+      ? 220
+      : Math.min(760, Math.max(240, echoTokenEstimate + 135));
+  const deepMathDefaultTokens = isMathComplex
+    ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(400, echoTokenEstimate + 240))
+    : inputChars <= 160
       ? 240
-      : Math.min(900, Math.max(260, echoTokenEstimate + 150));
+      : Math.min(760, Math.max(240, echoTokenEstimate + 145));
+
   const defaultTokens = looksMultiQuestion
     ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(520, echoTokenEstimate + 240))
     : hasImage
-      ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(360, echoTokenEstimate + 200))
-      : complexity === 'simple'
-        ? simpleDefaultTokens
-        : moderateDefaultTokens;
+      ? routingTier === 'deep-math'
+        ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(460, echoTokenEstimate + 240))
+        : routingTier === 'fast-easy' && (payload.ocrConfidence ?? 0) >= 0.65
+          ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(240, echoTokenEstimate + 130))
+          : Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(360, echoTokenEstimate + 180))
+      : routingTier === 'fast-easy'
+        ? fastEasyDefaultTokens
+        : routingTier === 'deep-math'
+          ? deepMathDefaultTokens
+          : moderateDefaultTokens;
 
   const minFloorForInput = looksMultiQuestion
     ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(480, echoTokenEstimate + 220))
     : hasImage
-      ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(360, echoTokenEstimate + 180))
-      : inputChars <= 240
-        ? 120
-        : complexity === 'simple'
-          ? Math.min(720, echoTokenEstimate + 110)
-          : Math.min(900, echoTokenEstimate + 140);
+      ? routingTier === 'deep-math'
+        ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(420, echoTokenEstimate + 200))
+        : routingTier === 'fast-easy' && (payload.ocrConfidence ?? 0) >= 0.65
+          ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(220, echoTokenEstimate + 120))
+          : Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(360, echoTokenEstimate + 180))
+      : routingTier === 'fast-easy'
+        ? inputChars <= 240
+          ? 96
+          : Math.min(520, echoTokenEstimate + 90)
+        : routingTier === 'deep-math' && isMathComplex
+          ? Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(360, echoTokenEstimate + 200))
+          : inputChars <= 240
+            ? 120
+            : Math.min(820, echoTokenEstimate + 140);
 
   const targetTokens =
     payload.maxOutputTokens !== undefined
       ? Math.max(payload.maxOutputTokens, minFloorForInput)
       : defaultTokens;
-  const maxTokens = Math.max(120, Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.round(targetTokens)));
+  const maxTokens = Math.max(96, Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.round(targetTokens)));
+
+  const systemPrompt =
+    routingTier === 'fast-easy' && !hasImage
+      ? FAST_SYSTEM_PROMPT
+      : routingTier === 'deep-math'
+        ? DEEP_MATH_SYSTEM_PROMPT
+        : SYSTEM_PROMPT;
 
   let userContent: ChatCompletionRequestBody['messages'][number]['content'];
   if (hasImage && payload.imageBase64 && payload.mimeType) {
@@ -429,7 +537,7 @@ export function buildNaraRouterChatPayload(
   const body: ChatCompletionRequestBody = {
     model: selectedModel,
     messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: systemPrompt },
       { role: 'user', content: userContent },
     ],
     max_tokens: maxTokens,
@@ -439,7 +547,7 @@ export function buildNaraRouterChatPayload(
     response_format: { type: 'json_object' },
   };
 
-  return { body, hasImage, selectedModel };
+  return { body, hasImage, selectedModel, routingTier };
 }
 
 function extractMessageText(content: unknown): string {
@@ -1428,6 +1536,7 @@ export async function analyzePracticeQuestion(
       isIncomplete: fastSolved.isIncomplete,
       verification: fastSolved.verification,
       provider: 'local-fast-path',
+      routingTier: 'instant-local',
       apiKeyLabel: 'local',
       modelUsed: 'deterministic-verifier',
       usage: null,
@@ -1474,23 +1583,41 @@ export async function analyzePracticeQuestion(
     );
   }
 
+  const looksMultiQuestion =
+    /\bQ2[.:]/i.test(payload.question ?? '') ||
+    (payload.options ?? []).some((opt) => /^\[Q2\]/i.test(opt));
+  const cleanQuestion = payload.question?.trim() || payload.recognizedText?.trim() || '';
+  const routingTier = classifyAiRoutingTier({
+    question: cleanQuestion,
+    options: payload.options ?? [],
+    hasImage,
+    looksMultiQuestion,
+  });
+  const tierTimeoutMs =
+    routingTier === 'fast-easy' && !hasImage
+      ? Math.min(config.timeoutMs, 14000)
+      : config.timeoutMs;
+
   const requestStart = Date.now();
   const totalBudgetMs =
     options.overallBudgetMs ??
     Math.max(
-      config.timeoutMs + 20,
-      Math.min(getBackendTotalBudgetMs(), Math.round(config.timeoutMs * 1.65))
+      tierTimeoutMs + 20,
+      Math.min(getBackendTotalBudgetMs(), Math.round(tierTimeoutMs * 1.65))
     );
   const deadlineMs = requestStart + totalBudgetMs;
-  const minAttemptFloorMs = Math.min(1000, Math.max(20, Math.floor(config.timeoutMs * 0.2)));
+  const minAttemptFloorMs = Math.min(1000, Math.max(20, Math.floor(tierTimeoutMs * 0.2)));
   const endpoint = `${config.baseUrl}/chat/completions`;
-  const primaryModel = hasImage ? config.visionModel || config.model : config.model;
-  const fallbackModel =
-    config.fallbackModel && config.fallbackModel !== primaryModel
-      ? config.fallbackModel
-      : undefined;
+  const standardModel = hasImage ? config.visionModel || config.model : config.model;
+  const primaryModel = selectModelForRoutingTier(routingTier, hasImage, config);
 
-  const modelQueue: string[] = [primaryModel, ...(fallbackModel ? [fallbackModel] : [])];
+  const modelQueue = Array.from(
+    new Set(
+      [primaryModel, standardModel, config.fallbackModel].filter(
+        (m): m is string => Boolean(m && m.trim())
+      )
+    )
+  );
   let lastError: NaraRouterServiceError | undefined;
   let rotatedCount = 0;
   const maxRotations = Math.max(0, keyPool.getConfiguredCount() - 1);
@@ -1500,8 +1627,8 @@ export async function analyzePracticeQuestion(
   modelLoop: for (let mIdx = 0; mIdx < modelQueue.length; mIdx++) {
     const activeModel = modelQueue[mIdx];
     const isFallbackModel = mIdx > 0;
-    let payloadState = buildNaraRouterChatPayload(payload, config, activeModel);
-    let currentBody = payloadState.body;
+    const payloadState = buildNaraRouterChatPayload(payload, config, activeModel);
+    const currentBody = payloadState.body;
     const serializedBody = JSON.stringify(currentBody);
     let networkAttempts = 0;
 
@@ -1567,7 +1694,7 @@ export async function analyzePracticeQuestion(
       }
 
       const attemptBudgetMs = deadlineMs - Date.now();
-      const attemptTimeoutMs = Math.max(1, Math.min(config.timeoutMs, attemptBudgetMs));
+      const attemptTimeoutMs = Math.max(1, Math.min(tierTimeoutMs, attemptBudgetMs));
       const controller = new AbortController();
       let timedOutLocally = false;
       const onCallerAbort = () => controller.abort();
@@ -1756,6 +1883,7 @@ export async function analyzePracticeQuestion(
           return {
             ...result,
             provider: 'nararouter',
+            routingTier,
             apiKeyId: activeKey.id,
             apiKeyLabel: activeKey.shortLabel,
             modelUsed: activeModel,

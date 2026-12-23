@@ -7,6 +7,9 @@ import {
   hasMateriallyChanged,
   hasOptionSequenceGap,
   canTriggerAiAnalysis,
+  containsSensitiveBlocklistTerm,
+  scrubSensitiveText,
+  scrubSensitiveQuestionPayload,
 } from './mcqParser';
 import type { OcrSpatialLine } from '../types/study';
 
@@ -389,5 +392,209 @@ test('parseMcqFromOcr preserves lookalike ordinary words verbatim and keeps mult
     'D. Wait for the O/0 check before\nsigning the form.',
   ]);
 });
+
+test('parseMcqFromOcr parses Mettl/CUCET split-screen exam portals with unlabeled radio options and strips portal chrome', () => {
+  const cleanDualPane = [
+    'CUCET Mock Commerce',
+    'Saved: 0 seconds ago',
+    'Assessment Time: 00:21:50',
+    'Finish Assessment',
+    '1. MOCK English',
+    '< 1 2 3 4 5 >',
+    'Previous | Next',
+    'Question 4',
+    'QQ Revisit Later',
+    'The number of students who passed the exam ____ lower than expected.',
+    'Select an option',
+    '& Clear Response',
+    'is',
+    'are',
+    'None of the above.',
+    'has',
+    'Mettl Online Assessment © 2021-20',
+    'tact us (Please add country code while dialing)',
+    '+91 80471-90902',
+  ].join('\n');
+
+  const parsed = parseMcqFromOcr(cleanDualPane, 0.90);
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.equal(parsed.isIncomplete, false);
+  assert.equal(parsed.isUncertain, false);
+  assert.equal(
+    parsed.question,
+    'The number of students who passed the exam ____ lower than expected.'
+  );
+  assert.deepEqual(parsed.options, [
+    'A. is',
+    'B. are',
+    'C. None of the above.',
+    'D. has',
+  ]);
+  assert.match(parsed.rawText, /Question 4/i);
+  assert.ok(!/Mettl|Revisit Later|Clear Response|Finish Assessment|Assessment Time|80471/i.test(parsed.question));
+});
+
+test('parseMcqFromOcr strips garbled radio-button artifacts while preserving negative math options', () => {
+  const noisy = [
+    'Question 4',
+    'The number of students who passed the exam lower than expected.',
+    'Select an option',
+    'Clear Response',
+    'k i ]is',
+    'O are',
+    '© None of the above.',
+    '~O has',
+  ].join('\n');
+
+  const parsed = parseMcqFromOcr(noisy, 0.82);
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.deepEqual(parsed.options, [
+    'A. is',
+    'B. are',
+    'C. None of the above.',
+    'D. has',
+  ]);
+
+  const mathPortal = [
+    'Question 7',
+    'Solve x + 8 = 3 for x.',
+    'Select an option',
+    'Clear Response',
+    '() -5',
+    '[] +5',
+    '○ 11',
+    '○ -11',
+  ].join('\n');
+  const mathParsed = parseMcqFromOcr(mathPortal, 0.88);
+  assert.equal(mathParsed.isValidPracticeQuestion, true);
+  assert.deepEqual(mathParsed.options, ['A. -5', 'B. +5', 'C. 11', 'D. -11']);
+});
+
+test('parseMcqFromOcr keeps split-screen right-pane options even when shifted past x=0.70 from angled phone framing', () => {
+  const lines: OcrSpatialLine[] = [
+    { text: 'Question 4', bbox: { x: 0.14, y: 0.22, width: 0.12, height: 0.03 } },
+    { text: 'The number of students who passed the exam ____ lower than expected.', bbox: { x: 0.14, y: 0.30, width: 0.42, height: 0.04 } },
+    { text: 'Select an option', bbox: { x: 0.68, y: 0.22, width: 0.14, height: 0.03 } },
+    { text: 'is', bbox: { x: 0.72, y: 0.30, width: 0.04, height: 0.03 } },
+    { text: 'are', bbox: { x: 0.72, y: 0.38, width: 0.05, height: 0.03 } },
+    { text: 'None of the above.', bbox: { x: 0.72, y: 0.46, width: 0.18, height: 0.03 } },
+    { text: 'has', bbox: { x: 0.72, y: 0.54, width: 0.05, height: 0.03 } },
+  ];
+
+  const parsed = parseMcqFromOcr(lines.map((l) => l.text).join('\n'), 0.89, 0.3, lines);
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.deepEqual(parsed.options, [
+    'A. is',
+    'B. are',
+    'C. None of the above.',
+    'D. has',
+  ]);
+});
+
+test('scrubSensitiveText removes emails, phone numbers, standalone IDs, and blocklist terms while preserving math/currency numbers', () => {
+  const dirty =
+    'Question 4: Contact student@example.com or +91 80471-90902. Candidate sandhu 4521624632 — if population 1234567890 grows by 5%, what is the result?';
+  const cleaned = scrubSensitiveText(dirty, 'sandhu, 99887766');
+  assert.ok(!cleaned.includes('student@example.com'));
+  assert.ok(!cleaned.includes('80471-90902'));
+  assert.ok(!cleaned.includes('4521624632'));
+  assert.ok(!/sandhu/i.test(cleaned));
+  assert.ok(cleaned.includes('population 1234567890'));
+  assert.equal(containsSensitiveBlocklistTerm('Header sandhu 4521', 'sandhu, 99887766'), true);
+  assert.equal(containsSensitiveBlocklistTerm('The number of students', 'sandhu, 99887766'), false);
+});
+
+test('scrubSensitiveQuestionPayload cleans question/options and drops truncated Clear Re fragments', () => {
+  const payload = scrubSensitiveQuestionPayload(
+    {
+      question: 'sandhu 4521624632 The number of students ____ lower than expected.',
+      options: ['A. is', 'B. are', 'C. None of the above.', 'D. has'],
+    },
+    'sandhu'
+  );
+  assert.equal(payload.question, 'The number of students ____ lower than expected.');
+  assert.deepEqual(payload.options, ['A. is', 'B. are', 'C. None of the above.', 'D. has']);
+
+  const parsed = parseMcqFromOcr(
+    [
+      'Question 4',
+      'Revisit La',
+      'The number of students who passed the exam ____ lower than expected.',
+      'Select an option',
+      'Clear Re',
+      'is',
+      'are',
+      'None of the above.',
+      'has',
+    ].join('\n'),
+    0.88
+  );
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.deepEqual(parsed.options, [
+    'A. is',
+    'B. are',
+    'C. None of the above.',
+    'D. has',
+  ]);
+});
+
+
+test('parseMcqFromOcr strips standalone radio-circle OCR lines (o, [e), (o)) from browser-preprocessed split-screen scans', () => {
+  const browserOcr = [
+    'Question 4',
+    'The number of students who passed the exam ____ lower than expected.',
+    'Select an option',
+    'o',
+    'is',
+    'are',
+    '[e)',
+    'o',
+    'None of the above.',
+    'has',
+  ].join('\n');
+
+  const parsed = parseMcqFromOcr(browserOcr, 0.85);
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.equal(parsed.isIncomplete, false);
+  assert.deepEqual(parsed.options, [
+    'A. is',
+    'B. are',
+    'C. None of the above.',
+    'D. has',
+  ]);
+});
+
+test('parseMcqFromOcr strips repeating diagonal watermark stamp lines (student name and ID) without hardcoding', () => {
+  const stamped = [
+    'Question 4',
+    'sandhu 4521624632',
+    'The number of students who passed the exam ____ lower than expected.',
+    'sandhu 4521624632',
+    'Select an option',
+    'sandhu 4521624632',
+    'is',
+    'are',
+    'None of the above.',
+    'has',
+    'sandhu 4521624632',
+  ].join('\n');
+
+  const parsed = parseMcqFromOcr(stamped, 0.85);
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.equal(
+    parsed.question,
+    'The number of students who passed the exam ____ lower than expected.'
+  );
+  assert.ok(!/sandhu|4521624632/i.test(parsed.question));
+  assert.deepEqual(parsed.options, [
+    'A. is',
+    'B. are',
+    'C. None of the above.',
+    'D. has',
+  ]);
+});
+
+
+
 
 

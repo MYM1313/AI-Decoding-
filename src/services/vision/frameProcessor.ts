@@ -8,12 +8,17 @@ import {
   classifyFrameVisibility,
   computeSmartQuestionCropRect,
   DEFAULT_SCAN_REGION,
+  detectRepeatingWatermarkNoise,
   mapScanRegionToSourceRect,
   preprocessRgbaForOcr,
   type AdaptiveEnhanceMetrics,
   type FrameVisibilityStatus,
   type SourceCropRect,
 } from './scanGeometry';
+import {
+  computeTightTextContentRect,
+  removeRepeatingWatermarkRgba,
+} from './watermarkRemover';
 
 export interface PreparedCanvasFrame {
   canvas: HTMLCanvasElement;
@@ -36,6 +41,12 @@ export interface VisionJpegCapture {
   isBlankFrame: boolean;
   visibilityStatus: FrameVisibilityStatus;
   sharpnessScore: number;
+  hasWatermark: boolean;
+  watermarkRemoved: boolean;
+  watermarkMethod?: 'periodic-template' | 'adaptive-fallback' | 'passthrough';
+  residualWatermarkRatio?: number;
+  removedHeader?: boolean;
+  removedFooter?: boolean;
 }
 
 export interface FramePreprocessOptions {
@@ -297,31 +308,73 @@ export function captureJpegForVision(
     visibilityStatus === 'dark' ||
     visibilityStatus === 'glare';
 
-  // Adaptive document text clarity enhancement for worksheets & printed tests
+  const watermarkCheck = isBlankFrame
+    ? { hasWatermark: false, watermarkCellRatio: 0, lowerWatermarkCellRatio: 0 }
+    : detectRepeatingWatermarkNoise(data, width, height);
+
+  let outWidth = width;
+  let outHeight = height;
+  let watermarkRemoved = false;
+  let watermarkMethod: 'periodic-template' | 'adaptive-fallback' | 'passthrough' = 'passthrough';
+  let residualWatermarkRatio = watermarkCheck.watermarkCellRatio;
+  let removedHeader = false;
+  let removedFooter = false;
+  let encodeQuality = quality;
+
+  // Adaptive document text clarity enhancement + on-device watermark/chrome stripping
   if (!isBlankFrame && mean >= 70 && stdDev >= 12 && width >= 64 && height >= 64) {
-    const minLum = Math.max(0, mean - 2.5 * stdDev);
-    const maxLum = Math.min(255, mean + 2.0 * stdDev);
-    const range = Math.max(20, maxLum - minLum);
+    if (watermarkCheck.hasWatermark) {
+      const cleaned = removeRepeatingWatermarkRgba(data, width, height);
+      watermarkMethod = cleaned.method;
+      residualWatermarkRatio = cleaned.afterRatio;
+      removedHeader = cleaned.removedHeader;
+      removedFooter = cleaned.removedFooter;
 
-    for (let i = 0; i < data.length; i += 4) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const tight = computeTightTextContentRect(cleaned.rgba, cleaned.width, cleaned.height);
+      const cropW = tight.sw;
+      const cropH = tight.sh;
 
-      // Stretch contrast softly around text luminance to sharpen dark text against paper
-      const stretchedY = Math.max(0, Math.min(255, ((y - minLum) / range) * 255));
-      const delta = (stretchedY - y) * 0.35;
+      // Overwrite visionCanvas strictly with the cleaned, chrome-free tight crop so raw sensitive pixels never leave RAM.
+      const croppedPixels = new Uint8ClampedArray(cropW * cropH * 4);
+      for (let y = 0; y < cropH; y++) {
+        const srcOff = ((tight.sy + y) * cleaned.width + tight.sx) * 4;
+        const dstOff = y * cropW * 4;
+        croppedPixels.set(cleaned.rgba.subarray(srcOff, srcOff + cropW * 4), dstOff);
+      }
 
-      data[i] = Math.max(0, Math.min(255, Math.round(r + delta)));
-      data[i + 1] = Math.max(0, Math.min(255, Math.round(g + delta)));
-      data[i + 2] = Math.max(0, Math.min(255, Math.round(b + delta)));
+      if (visionCanvas.width !== cropW) visionCanvas.width = cropW;
+      if (visionCanvas.height !== cropH) visionCanvas.height = cropH;
+      visionCtx.putImageData(new ImageData(croppedPixels, cropW, cropH), 0, 0);
+
+      outWidth = cropW;
+      outHeight = cropH;
+      watermarkRemoved = cleaned.method !== 'passthrough' && cleaned.afterRatio <= 0.35;
+      encodeQuality = Math.max(quality, 0.9);
+    } else {
+      const minLum = Math.max(0, mean - 2.5 * stdDev);
+      const maxLum = Math.min(255, mean + 2.0 * stdDev);
+      const range = Math.max(20, maxLum - minLum);
+
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+        // Stretch contrast softly around text luminance to sharpen dark text against paper
+        const stretchedY = Math.max(0, Math.min(255, ((y - minLum) / range) * 255));
+        const delta = (stretchedY - y) * 0.35;
+
+        data[i] = Math.max(0, Math.min(255, Math.round(r + delta)));
+        data[i + 1] = Math.max(0, Math.min(255, Math.round(g + delta)));
+        data[i + 2] = Math.max(0, Math.min(255, Math.round(b + delta)));
+      }
+      visionCtx.putImageData(new ImageData(data, width, height), 0, 0);
     }
-    visionCtx.putImageData(new ImageData(data, width, height), 0, 0);
   }
 
   const TARGET_MAX_BASE64_CHARS = 260_000;
-  let dataUrl = visionCanvas.toDataURL('image/jpeg', quality);
+  let dataUrl = visionCanvas.toDataURL('image/jpeg', encodeQuality);
   let base64 = dataUrl.split(',')[1] ?? '';
 
   if (base64.length > TARGET_MAX_BASE64_CHARS && quality > 0.72) {
@@ -332,10 +385,10 @@ export function captureJpegForVision(
     dataUrl = visionCanvas.toDataURL('image/jpeg', 0.62);
     base64 = dataUrl.split(',')[1] ?? '';
   }
-  if (base64.length > 340_000 && Math.max(width, height) > 960) {
-    const downScale = 960 / Math.max(width, height);
-    const dw = Math.max(1, Math.round(width * downScale));
-    const dh = Math.max(1, Math.round(height * downScale));
+  if (base64.length > 340_000 && Math.max(outWidth, outHeight) > 960) {
+    const downScale = 960 / Math.max(outWidth, outHeight);
+    const dw = Math.max(1, Math.round(outWidth * downScale));
+    const dh = Math.max(1, Math.round(outHeight * downScale));
     const tmp = document.createElement('canvas');
     tmp.width = dw;
     tmp.height = dh;
@@ -343,9 +396,11 @@ export function captureJpegForVision(
     if (tmpCtx) {
       tmpCtx.imageSmoothingEnabled = true;
       tmpCtx.imageSmoothingQuality = 'high';
-      tmpCtx.drawImage(visionCanvas, 0, 0, width, height, 0, 0, dw, dh);
+      tmpCtx.drawImage(visionCanvas, 0, 0, outWidth, outHeight, 0, 0, dw, dh);
       dataUrl = tmp.toDataURL('image/jpeg', 0.74);
       base64 = dataUrl.split(',')[1] ?? '';
+      outWidth = dw;
+      outHeight = dh;
     }
     tmp.width = 0;
     tmp.height = 0;
@@ -354,24 +409,37 @@ export function captureJpegForVision(
   const sizeKb = Math.round((base64.length * 3) / 4 / 1024);
 
   devLog('vision-jpeg-capture', {
-    width,
-    height,
+    width: outWidth,
+    height: outHeight,
     sizeKb,
     isBlankFrame,
     visibilityStatus,
     sharpnessScore: Number(sharpnessScore.toFixed(2)),
+    hasWatermark: watermarkCheck.hasWatermark,
+    watermarkRemoved,
+    watermarkMethod,
+    watermarkRatio: watermarkCheck.watermarkCellRatio,
+    residualWatermarkRatio,
+    removedHeader,
+    removedFooter,
   });
 
   return {
     base64,
     mimeType: 'image/jpeg',
     dataUrl,
-    width,
-    height,
+    width: outWidth,
+    height: outHeight,
     sizeKb,
     isBlankFrame,
     visibilityStatus,
     sharpnessScore: Number(sharpnessScore.toFixed(2)),
+    hasWatermark: watermarkCheck.hasWatermark,
+    watermarkRemoved,
+    watermarkMethod,
+    residualWatermarkRatio,
+    removedHeader,
+    removedFooter,
   };
 }
 
@@ -450,7 +518,19 @@ export async function cropVisionCaptureByFocusBox(
       to: `${smartCapture.width}x${smartCapture.height}`,
       sizeKb: smartCapture.sizeKb,
     });
-    return smartCapture;
+    return {
+      ...smartCapture,
+      hasWatermark: capture.hasWatermark || smartCapture.hasWatermark,
+      watermarkRemoved: capture.watermarkRemoved || smartCapture.watermarkRemoved,
+      watermarkMethod: capture.watermarkRemoved
+        ? capture.watermarkMethod
+        : smartCapture.watermarkMethod,
+      residualWatermarkRatio: capture.watermarkRemoved
+        ? capture.residualWatermarkRatio
+        : smartCapture.residualWatermarkRatio,
+      removedHeader: capture.removedHeader || smartCapture.removedHeader,
+      removedFooter: capture.removedFooter || smartCapture.removedFooter,
+    };
   } catch {
     return capture;
   }

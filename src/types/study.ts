@@ -103,6 +103,8 @@ export interface TokenUsageSummary {
   totalTokens: number;
 }
 
+export type RoutingTier = 'instant-local' | 'fast-easy' | 'balanced-moderate' | 'deep-math';
+
 export interface AnalyzeResponse {
   hasQuestion: boolean;
   question: string;
@@ -116,6 +118,7 @@ export interface AnalyzeResponse {
   items?: SolvedQuestionItem[];
   verification?: VerificationSummary;
   provider?: 'nararouter' | 'local-fast-path';
+  routingTier?: RoutingTier;
   apiKeyId?: string;
   apiKeyLabel?: string;
   modelUsed?: string;
@@ -139,6 +142,7 @@ export interface PracticeResultRecord {
   items?: SolvedQuestionItem[];
   verification?: VerificationSummary;
   provider?: 'nararouter' | 'local-fast-path';
+  routingTier?: RoutingTier;
   apiKeyId?: string;
   apiKeyLabel?: string;
   modelUsed?: string;
@@ -163,6 +167,7 @@ export interface ScannerSettings {
   scanRegion: ScanRegion;
   optionDisplayLayout?: 'vertical-pairs' | 'horizontal-pairs' | 'stacked';
   companionPairingCode?: string;
+  privacyBlocklist?: string;
   settingsVersion?: number;
 }
 

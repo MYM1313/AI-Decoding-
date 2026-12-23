@@ -304,9 +304,23 @@ export function NaraRouterDashboard() {
 
         {/* Models Row */}
         {status && (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">
             <div className="rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] p-3 space-y-0.5">
-              <p className="text-[11px] font-medium text-[#52525B]">Primary Model</p>
+              <p className="text-[11px] font-medium text-[#52525B]">Fast Easy Model</p>
+              <p className="text-xs font-mono font-semibold text-[#171717] break-all">
+                {status.models.fast ?? status.models.primary}
+              </p>
+              <p className="text-[10px] font-mono text-[#737373]">NARAROUTER_FAST_MODEL</p>
+            </div>
+            <div className="rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] p-3 space-y-0.5">
+              <p className="text-[11px] font-medium text-[#52525B]">Complex Math / Logic</p>
+              <p className="text-xs font-mono font-semibold text-[#171717] break-all">
+                {status.models.reasoning ?? status.models.primary}
+              </p>
+              <p className="text-[10px] font-mono text-[#737373]">NARAROUTER_REASONING_MODEL</p>
+            </div>
+            <div className="rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] p-3 space-y-0.5">
+              <p className="text-[11px] font-medium text-[#52525B]">Standard Model</p>
               <p className="text-xs font-mono font-semibold text-[#171717] break-all">
                 {status.models.primary}
               </p>
@@ -552,8 +566,8 @@ export function NaraRouterDashboard() {
               </span>
               . Optional overrides:{' '}
               <span className="font-mono text-[#171717]">
-                NARAROUTER_MODEL, NARAROUTER_VISION_MODEL, NARAROUTER_FALLBACK_MODEL,
-                NARAROUTER_RPM_LIMIT
+                NARAROUTER_MODEL, NARAROUTER_VISION_MODEL, NARAROUTER_FAST_MODEL,
+                NARAROUTER_REASONING_MODEL, NARAROUTER_FALLBACK_MODEL, NARAROUTER_RPM_LIMIT
               </span>
               .
             </p>

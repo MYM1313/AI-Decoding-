@@ -295,3 +295,36 @@ test('analyzePracticeQuestionRequest deduplicates concurrent identical requests 
   assert.equal(r2.data.answer, '42');
 });
 
+test('analyzePracticeQuestionRequest extracts routingTier and model metadata from response headers or body', async () => {
+  const fromHeader = await analyzePracticeQuestionRequest(
+    { question: 'He goes to school by bus.' },
+    {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            hasQuestion: true,
+            question: 'He goes to school by bus.',
+            options: ['A. True', 'B. False'],
+            correctOption: 'A',
+            answer: 'True',
+            confidence: 0.97,
+          }),
+          {
+            status: 200,
+            headers: {
+              'X-Routing-Tier': 'fast-easy',
+              'X-Model-Used': 'glm-5.3-flash-free',
+              'X-Api-Key-Label': 'api 1',
+              'X-Processing-Duration-Ms': '120',
+            },
+          }
+        ),
+    }
+  );
+  assert.equal(fromHeader.data.routingTier, 'fast-easy');
+  assert.equal(fromHeader.data.modelUsed, 'glm-5.3-flash-free');
+  assert.equal(fromHeader.data.apiKeyLabel, 'api 1');
+  assert.equal(fromHeader.durationMs, 120);
+});
+
+

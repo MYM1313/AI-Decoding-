@@ -133,6 +133,94 @@ export function classifyFrameVisibility(params: {
   return 'clear';
 }
 
+export interface WatermarkDetectionResult {
+  hasWatermark: boolean;
+  watermarkCellRatio: number;
+  lowerWatermarkCellRatio: number;
+}
+
+/**
+ * Detects bright-background pages covered in repeating semi-transparent/gray
+ * watermark stamps (e.g. tiled student name, roll number, ID, or email stamps).
+ * Runs in <3ms using a 10x6 spatial grid; clean exam pages have empty lower margins
+ * (~0-5% watermark cells), while watermarked exam portals exceed ~55% overall / 60% lower.
+ */
+export function detectRepeatingWatermarkNoise(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): WatermarkDetectionResult {
+  const empty: WatermarkDetectionResult = {
+    hasWatermark: false,
+    watermarkCellRatio: 0,
+    lowerWatermarkCellRatio: 0,
+  };
+  if (width < 160 || height < 120 || rgba.length < width * height * 4) {
+    return empty;
+  }
+
+  const cols = 10;
+  const rows = 6;
+  let wmCells = 0;
+  let totalCells = 0;
+  let lowerWmCells = 0;
+  let lowerTotalCells = 0;
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = Math.floor((0.2 + r * 0.115) * height);
+    const y1 = Math.min(height, Math.floor((0.2 + (r + 1) * 0.115) * height));
+    if (y1 <= y0) continue;
+
+    for (let c = 0; c < cols; c++) {
+      const x0 = Math.floor((0.05 + c * 0.09) * width);
+      const x1 = Math.min(width, Math.floor((0.05 + (c + 1) * 0.09) * width));
+      if (x1 <= x0) continue;
+
+      let lumSum = 0;
+      let sampleCount = 0;
+      let midGrayCount = 0;
+      let darkInkCount = 0;
+
+      for (let y = y0; y < y1; y += 2) {
+        const rowOffset = y * width * 4;
+        for (let x = x0; x < x1; x += 2) {
+          const idx = rowOffset + x * 4;
+          const lum = 0.2126 * rgba[idx] + 0.7152 * rgba[idx + 1] + 0.0722 * rgba[idx + 2];
+          lumSum += lum;
+          sampleCount++;
+          if (lum >= 70 && lum <= 215) midGrayCount++;
+          if (lum < 65) darkInkCount++;
+        }
+      }
+
+      if (sampleCount < 16) continue;
+      const mean = lumSum / sampleCount;
+      const midRatio = midGrayCount / sampleCount;
+      const darkRatio = darkInkCount / sampleCount;
+      const isWmCell = mean >= 175 && midRatio >= 0.03 && midRatio <= 0.45 && darkRatio <= 0.025;
+
+      totalCells++;
+      if (isWmCell) wmCells++;
+      if (r >= 3) {
+        lowerTotalCells++;
+        if (isWmCell) lowerWmCells++;
+      }
+    }
+  }
+
+  const watermarkCellRatio = totalCells > 0 ? wmCells / totalCells : 0;
+  const lowerWatermarkCellRatio = lowerTotalCells > 0 ? lowerWmCells / lowerTotalCells : 0;
+  const hasWatermark =
+    (watermarkCellRatio >= 0.52 && lowerWatermarkCellRatio >= 0.55) ||
+    lowerWatermarkCellRatio >= 0.75;
+
+  return {
+    hasWatermark,
+    watermarkCellRatio: Number(watermarkCellRatio.toFixed(3)),
+    lowerWatermarkCellRatio: Number(lowerWatermarkCellRatio.toFixed(3)),
+  };
+}
+
 /**
  * Clamps a scan region safely within [0..1] bounds supporting full-frame scanning.
  */

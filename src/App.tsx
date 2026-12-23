@@ -38,7 +38,8 @@ import {
   saveQuestionSessionState,
 } from './utils/questionSessionStore';
 import {
-  classifyQuestionComplexity,
+  classifyAiRoutingTier,
+  isMathOrSymbolicComplex,
   trySolveDeterministicFastPath,
 } from '../server/practiceVerifier';
 import {
@@ -919,6 +920,7 @@ export default function App() {
           isIncomplete: false,
           verification: instantSolved.verification,
           provider: 'local-fast-path',
+          routingTier: 'instant-local',
           apiKeyLabel: 'local',
           processingDurationMs: instantDurationMs,
           timestamp: new Date().toISOString(),
@@ -969,17 +971,26 @@ export default function App() {
 
       try {
         const isMultiManual = /\bQ2[.:]/i.test(payload.question);
-        const isSimpleManual =
-          !isMultiManual &&
-          classifyQuestionComplexity(payload.question, payload.options) === 'simple';
+        const manualTier = classifyAiRoutingTier({
+          question: payload.question,
+          options: payload.options,
+          hasImage: false,
+          looksMultiQuestion: isMultiManual,
+        });
+        const isMathComplexManual = isMathOrSymbolicComplex(
+          payload.question,
+          payload.options
+        );
         const inputChars =
           payload.question.length + (payload.options?.join(' ').length ?? 0);
         const minNeededForInput = Math.ceil(inputChars / 2.2) + 140;
         const requestedManualTokens = isMultiManual
           ? Math.max(settings.maxOutputTokens, minNeededForInput, 560)
-          : isSimpleManual && inputChars <= 160
-            ? Math.min(settings.maxOutputTokens, 180)
-            : Math.max(settings.maxOutputTokens, minNeededForInput, 280);
+          : manualTier === 'fast-easy' && inputChars <= 160
+            ? Math.min(settings.maxOutputTokens, 150)
+            : manualTier === 'deep-math' && isMathComplexManual
+              ? Math.max(settings.maxOutputTokens, minNeededForInput, 520)
+              : Math.max(settings.maxOutputTokens, minNeededForInput, 260);
 
         const res = await analyzePracticeQuestionRequest(
           {
@@ -1011,6 +1022,7 @@ export default function App() {
           items: res.data.items,
           verification: res.data.verification,
           provider: res.data.provider,
+          routingTier: res.data.routingTier,
           apiKeyId: res.data.apiKeyId,
           apiKeyLabel: res.data.apiKeyLabel,
           modelUsed: res.data.modelUsed,
@@ -1047,7 +1059,7 @@ export default function App() {
         setDiagnostics((prev) => ({
           ...prev,
           lastApiDurationMs: res.durationMs,
-          lastApiStatus: '200 OK',
+          lastApiStatus: res.data.routingTier ? `200 OK · ${res.data.routingTier}` : '200 OK',
         }));
 
         setActiveResult(record);

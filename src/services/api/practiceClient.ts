@@ -1,4 +1,4 @@
-import type { AnalyzeResponse } from '../../types/study';
+import type { AnalyzeResponse, RoutingTier } from '../../types/study';
 import { computeContentFingerprint } from '../../utils/mcqParser';
 import {
   inspectDecodedImageDimensions,
@@ -228,6 +228,8 @@ export interface NaraRouterStatusResponse {
   models: {
     primary: string;
     vision: string;
+    fast?: string | null;
+    reasoning?: string | null;
     fallback: string | null;
   };
   timeoutMs: number;
@@ -785,6 +787,16 @@ export async function analyzePracticeQuestionRequest(
           body.provider === 'nararouter' || body.provider === 'local-fast-path'
             ? body.provider
             : undefined;
+        const headerRoutingTier = response.headers.get('X-Routing-Tier');
+        const rawRoutingTier =
+          typeof body.routingTier === 'string' ? body.routingTier : headerRoutingTier;
+        const resolvedRoutingTier: RoutingTier | undefined =
+          rawRoutingTier === 'instant-local' ||
+          rawRoutingTier === 'fast-easy' ||
+          rawRoutingTier === 'balanced-moderate' ||
+          rawRoutingTier === 'deep-math'
+            ? rawRoutingTier
+            : undefined;
         const resolvedApiKeyId =
           typeof body.apiKeyId === 'string' && body.apiKeyId.trim()
             ? body.apiKeyId.trim()
@@ -823,6 +835,7 @@ export async function analyzePracticeQuestionRequest(
           ...(body.verification ? { verification: body.verification } : {}),
           ...(rawItems && rawItems.length >= 2 ? { items: rawItems } : {}),
           ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+          ...(resolvedRoutingTier ? { routingTier: resolvedRoutingTier } : {}),
           ...(resolvedApiKeyId ? { apiKeyId: resolvedApiKeyId } : {}),
           ...(resolvedApiKeyLabel ? { apiKeyLabel: resolvedApiKeyLabel } : {}),
           ...(resolvedModelUsed ? { modelUsed: resolvedModelUsed } : {}),

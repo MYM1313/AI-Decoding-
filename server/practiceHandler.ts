@@ -99,6 +99,8 @@ export function getNaraRouterStatusPayload() {
   let baseUrl = 'https://router.bynara.id/v1';
   let primaryModel = 'glm-5.3-flash-free';
   let visionModel = 'glm-5.3-flash-free';
+  let fastModel: string | null = 'glm-5.3-flash-free';
+  let reasoningModel: string | null = 'glm-5.3-flash-free';
   let fallbackModel: string | null = 'mistral-medium-free';
   let timeoutMs = 26000;
   let configValid = true;
@@ -107,6 +109,8 @@ export function getNaraRouterStatusPayload() {
     baseUrl = cfg.baseUrl;
     primaryModel = cfg.model;
     visionModel = cfg.visionModel;
+    fastModel = cfg.fastModel ?? cfg.model;
+    reasoningModel = cfg.reasoningModel ?? cfg.model;
     fallbackModel = cfg.fallbackModel ?? null;
     timeoutMs = cfg.timeoutMs;
   } catch {
@@ -141,6 +145,8 @@ export function getNaraRouterStatusPayload() {
     models: {
       primary: primaryModel,
       vision: visionModel,
+      fast: fastModel,
+      reasoning: reasoningModel,
       fallback: fallbackModel,
     },
     timeoutMs,
@@ -486,7 +492,7 @@ export async function executeAnalyzePracticeRequest(
 
   const rawMaxTokens =
     typeof body.maxOutputTokens === 'number' && Number.isFinite(body.maxOutputTokens)
-      ? Math.max(120, Math.min(1600, Math.round(body.maxOutputTokens)))
+      ? Math.max(96, Math.min(1600, Math.round(body.maxOutputTokens)))
       : undefined;
 
   const clientFingerprint =
@@ -546,6 +552,9 @@ export async function executeAnalyzePracticeRequest(
     }
     if (lockOutcome.result.modelUsed) {
       headers['X-Model-Used'] = lockOutcome.result.modelUsed;
+    }
+    if (lockOutcome.result.routingTier) {
+      headers['X-Routing-Tier'] = lockOutcome.result.routingTier;
     }
     if (lockOutcome.result.usage?.totalTokens !== undefined) {
       headers['X-Tokens-Used'] = String(lockOutcome.result.usage.totalTokens);

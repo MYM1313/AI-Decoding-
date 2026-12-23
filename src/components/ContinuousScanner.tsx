@@ -96,6 +96,7 @@ import {
   canTriggerAiAnalysis,
   computeContentFingerprint,
   hasOptionSequenceGap,
+  scrubSensitiveQuestionPayload,
 } from '../utils/mcqParser';
 import {
   validateImageScanReadiness,
@@ -110,7 +111,8 @@ import {
 import { studyIndexedDb } from '../services/storage/indexedDbAdapter';
 import { devLog, devWarn } from '../utils/devLogger';
 import {
-  classifyQuestionComplexity,
+  classifyAiRoutingTier,
+  isMathOrSymbolicComplex,
   MISSING_VISUAL_OR_PASSAGE_RE,
   trySolveDeterministicFastPath,
 } from '../../server/practiceVerifier';
@@ -534,7 +536,7 @@ export function ContinuousScanner({
             ? sampleVideoSignature(
                 v,
                 settingsRef.current.scanRegion,
-                'cover',
+                'contain',
                 digitalZoomScaleRef.current
               )
             : null;
@@ -792,6 +794,8 @@ export function ContinuousScanner({
             ambiguity: undefined,
             isIncomplete: false,
             verification: instantSolved.verification,
+            provider: 'local-fast-path',
+            routingTier: 'instant-local',
             processingDurationMs: instantDurationMs,
             timestamp: new Date().toISOString(),
             savedImageDataUrl:
@@ -847,15 +851,16 @@ export function ContinuousScanner({
         /\b(?:1\d{3}|20\d{2})\s*[-–]\s*(?:1\d{3}|20\d{2}|\d{2})\b/g,
         ' '
       );
+      const textForMathCheck = textWithoutRanges.replace(/_{2,}/g, ' ');
       const hasMathOperatorsOrSymbols = Boolean(
         parsed &&
-          (/\d\s*[+*/^×÷=<>≤≥≠≈]\s*[\d(a-z\-]/i.test(textWithoutRanges) ||
-            /\d\s+[-−]\s+[\d(a-z]/i.test(textWithoutRanges) ||
-            /(?:^|[\s(=+\-*/])[-−]\s*\d/.test(textWithoutRanges) ||
-            /[a-z]\s*[=^_<>≤≥≠]\s*[\da-z(\-]/i.test(textWithoutRanges) ||
-            /[√∛∜∫∑∏∂∇±≤≥≠≈⁰-⁹₀-₉_½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒<>]/.test(textWithoutRanges) ||
-            /\d\s*\/\s*\d/.test(textWithoutRanges) ||
-            /\b(?!(?:q|p)\d+\b)[a-z]\d+\b/i.test(textWithoutRanges))
+          (/\d\s*[+*/^×÷=<>≤≥≠≈]\s*[\d(a-z\-]/i.test(textForMathCheck) ||
+            /\d\s+[-−]\s+[\d(a-z]/i.test(textForMathCheck) ||
+            /(?:^|[\s(=+\-*/])[-−]\s*\d/.test(textForMathCheck) ||
+            /[a-z]\s*[=^_<>≤≥≠]\s*[\da-z(\-]/i.test(textForMathCheck) ||
+            /[√∛∜∫∑∏∂∇±≤≥≠≈⁰-⁹₀-₉_½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒<>]/.test(textForMathCheck) ||
+            /\d\s*\/\s*\d/.test(textForMathCheck) ||
+            /\b(?!(?:q|p)\d+\b)[a-z]\d+\b/i.test(textForMathCheck))
       );
       const referencesVisualOrMissingContext = Boolean(
         parsed && MISSING_VISUAL_OR_PASSAGE_RE.test(combinedOcrCheckText)
@@ -872,6 +877,19 @@ export function ContinuousScanner({
           rawNonEmptyLines.length >= 4 &&
           rawNonEmptyLines.slice(1).filter((l) => l.length <= 75).length >= 3
       );
+      const wmCleanedOcrIsComplete =
+        !visionCapture?.watermarkRemoved ||
+        Boolean(
+          parsed &&
+            parsed.confidence >= 0.82 &&
+            parsed.options.length >= 2 &&
+            /[?.!_]\s*$/.test(parsed.question.trim()) &&
+            !/^["'`]|^(?:question\s+\d+\s*:\s*)?["'`0]{1,2}\s/i.test(parsed.question.trim()) &&
+            !/\b00\b/.test(parsed.question) &&
+            !/\b(?:clear\s+re|revisit\s+la)\b/i.test(
+              [parsed.question, ...parsed.options].join(' ')
+            )
+        );
       const ocrIsCleanAndHighConf = Boolean(
         parsed?.isValidPracticeQuestion &&
           !parsed.isUncertain &&
@@ -880,6 +898,7 @@ export function ContinuousScanner({
           !hasMathOperatorsOrSymbols &&
           !referencesVisualOrMissingContext &&
           !hasUnparsedChoiceLines &&
+          wmCleanedOcrIsComplete &&
           ((parsed.options.length >= 2 && parsed.confidence >= smartHybridTextThreshold) ||
             (parsed.options.length === 0 &&
               parsed.confidence >= Math.max(smartHybridTextThreshold, 0.80)))
@@ -945,6 +964,32 @@ export function ContinuousScanner({
       }
 
       if (!useTextOnly) {
+        // Strict no-leak privacy gate: NEVER transmit a frame whose repeating name/ID
+        // watermark could not be cleanly stripped locally in browser RAM.
+        const residualRatio = visionCapture?.residualWatermarkRatio ?? 1;
+        if (
+          visionCapture?.hasWatermark &&
+          (!visionCapture.watermarkRemoved || residualRatio > 0.35)
+        ) {
+          if (triggerSource === 'auto-pick') {
+            autoPickHoldUntilRef.current = Date.now() + 4500;
+            lastAttemptedSignatureRef.current = captureSignature ?? lastAttemptedSignatureRef.current;
+            refreshSceneLock();
+          }
+          const privacyMsg =
+            'Watermark could not be removed safely. Blocked sending the image to protect your sensitive info — hold steadier or zoom closer.';
+          onStatusChange('no-question-in-view', privacyMsg);
+          setOverlayHint('Protected · Hold steady to clean watermark');
+          emitVisibilityAlert(
+            'unreadable-question',
+            'Image Blocked for Privacy',
+            privacyMsg,
+            'Hold the phone steady and flat against the screen so repeating name/code stamps can be erased locally before sending.',
+            triggerSource !== 'auto-pick'
+          );
+          return;
+        }
+
         const imageReadiness = !visionCapture || !visionCapture.base64
           ? {
               ready: false,
@@ -1191,39 +1236,89 @@ export function ContinuousScanner({
       setOverlayHint(useTextOnly ? 'Solving OCR text...' : 'Solving cropped image...');
 
       const isMulti = (parsed?.completeQuestions?.length ?? 0) >= 2;
-      const isSimpleText =
-        useTextOnly &&
-        !isMulti &&
-        Boolean(parsed) &&
-        classifyQuestionComplexity(parsed!.question, parsed!.options) === 'simple';
+      const detectedTier = classifyAiRoutingTier({
+        question: parsed?.question,
+        options: parsed?.options,
+        hasImage: !useTextOnly,
+        looksMultiQuestion: isMulti,
+      });
+      const isMathComplex = Boolean(
+        parsed && isMathOrSymbolicComplex(parsed.question, parsed.options)
+      );
       const inputChars =
         (parsed?.question.length ?? 0) + (parsed?.options.join(' ').length ?? 0);
       const minNeededForInput = inputChars > 0 ? Math.ceil(inputChars / 2.2) + 140 : 240;
+      const baseBudget = currentSettings.maxOutputTokens ?? 420;
       const effectiveTokenBudget = isMulti
-        ? Math.max(currentSettings.maxOutputTokens ?? 260, minNeededForInput, 560)
-        : isSimpleText && inputChars <= 160
-          ? Math.min(currentSettings.maxOutputTokens ?? 260, 180)
-          : Math.max(currentSettings.maxOutputTokens ?? 260, minNeededForInput, 280);
+        ? Math.max(baseBudget, minNeededForInput, 560)
+        : useTextOnly && detectedTier === 'fast-easy' && inputChars <= 160
+          ? Math.min(baseBudget, 150)
+          : detectedTier === 'deep-math' && isMathComplex
+            ? Math.max(baseBudget, minNeededForInput, 520)
+            : Math.max(baseBudget, minNeededForInput, 260);
       const usedMode: 'ocr-text' | 'vision-crop' = useTextOnly ? 'ocr-text' : 'vision-crop';
 
       try {
         // Strictly send at most 1 AI request per question — never follow up with token-boost retries,
         // automatic OCR-to-vision second calls, or post-response verification calls.
-        const apiRes = await analyzePracticeQuestionRequest(
+        const rawQuestionNumMatch = parsed?.rawText
+          ? /(?:^|\n)\s*(?:question\s*(?:no\.?|number|#)?|q\.?)\s*(\d{1,3})\s*(?:[.:)\-]|\s|$)/i.exec(
+              parsed.rawText
+            )
+          : null;
+        const textQuestionToSend =
+          parsed &&
+          rawQuestionNumMatch &&
+          !/^(?:question|q\.?)\s*\d|\d+[.)]/i.test(parsed.question.trim())
+            ? `Question ${rawQuestionNumMatch[1]}: ${parsed.question}`
+            : parsed?.question ?? '';
+
+        const scrubbedTextPayload =
           useTextOnly && parsed
+            ? scrubSensitiveQuestionPayload(
+                {
+                  question: textQuestionToSend,
+                  options: parsed.options,
+                  ...(parsed.options.length === 0 ? { recognizedText: parsed.rawText } : {}),
+                },
+                currentSettings.privacyBlocklist
+              )
+            : null;
+        // When falling back to Vision AI on a cleaned watermark-removed crop, omit incomplete
+        // OCR hints so Vision AI reads the spotless image directly without missing-option bias.
+        const omitPartialHintForCleanedCrop = Boolean(visionCapture?.watermarkRemoved);
+        const scrubbedHintPayload =
+          !useTextOnly && !omitPartialHintForCleanedCrop && parsed
+            ? scrubSensitiveQuestionPayload(
+                {
+                  question: parsed.question || undefined,
+                  options: parsed.options?.length ? parsed.options : undefined,
+                },
+                currentSettings.privacyBlocklist
+              )
+            : null;
+
+        const apiRes = await analyzePracticeQuestionRequest(
+          useTextOnly && parsed && scrubbedTextPayload
             ? {
-                question: parsed.question,
-                options: parsed.options,
-                ...(parsed.options.length === 0 ? { recognizedText: parsed.rawText } : {}),
+                question: scrubbedTextPayload.question ?? '',
+                options: scrubbedTextPayload.options ?? [],
+                ...(parsed.options.length === 0 && scrubbedTextPayload.recognizedText
+                  ? { recognizedText: scrubbedTextPayload.recognizedText }
+                  : {}),
                 ocrConfidence: parsed.confidence,
                 maxOutputTokens: effectiveTokenBudget,
               }
             : {
                 imageBase64: visionCapture!.base64,
                 mimeType: visionCapture!.mimeType,
-                question: parsed?.question || undefined,
-                options: parsed?.options?.length ? parsed.options : undefined,
-                ocrConfidence: parsed?.confidence,
+                ...(scrubbedHintPayload?.question ? { question: scrubbedHintPayload.question } : {}),
+                ...(scrubbedHintPayload?.options?.length
+                  ? { options: scrubbedHintPayload.options }
+                  : {}),
+                ...(!omitPartialHintForCleanedCrop && parsed?.confidence !== undefined
+                  ? { ocrConfidence: parsed.confidence }
+                  : {}),
                 maxOutputTokens: effectiveTokenBudget,
               },
           { signal: controller.signal }
@@ -1246,7 +1341,7 @@ export function ContinuousScanner({
 
         updateDiag({
           lastApiDurationMs: apiRes.durationMs,
-          lastApiStatus: '200 OK',
+          lastApiStatus: apiRes.data.routingTier ? `200 OK · ${apiRes.data.routingTier}` : '200 OK',
         });
 
         if (!apiRes.data.hasQuestion || !apiRes.data.question) {
@@ -1359,6 +1454,7 @@ export function ContinuousScanner({
           items: apiRes.data.items,
           verification: apiRes.data.verification,
           provider: apiRes.data.provider,
+          routingTier: apiRes.data.routingTier,
           apiKeyId: apiRes.data.apiKeyId,
           apiKeyLabel: apiRes.data.apiKeyLabel,
           modelUsed: apiRes.data.modelUsed,
@@ -1622,13 +1718,13 @@ export function ContinuousScanner({
         sampleVideoSignature(
           video,
           currentSettings.scanRegion,
-          'cover',
+          'contain',
           digitalZoomScaleRef.current
         );
 
       // Capture cropped JPEG synchronously before async OCR so the exact frame matches
       let visionCapture: VisionJpegCapture | null = null;
-      const visionMaxDim = Math.min(currentSettings.imageMaxDimension, 1024);
+      const visionMaxDim = Math.min(Math.max(currentSettings.imageMaxDimension, 1280), 1280);
       const ocrMaxDim = Math.max(
         1280,
         Math.min(1600, currentSettings.imageMaxDimension >= 1024 ? 1440 : 1280)
@@ -1639,10 +1735,10 @@ export function ContinuousScanner({
           video.videoWidth,
           video.videoHeight,
           visionMaxDim,
-          0.80,
+          0.82,
           {
             scanRegion: currentSettings.scanRegion,
-            objectFit: 'cover',
+            objectFit: 'contain',
             viewportWidth: video.clientWidth,
             viewportHeight: video.clientHeight,
             digitalZoom: digitalZoomScaleRef.current,
@@ -1659,24 +1755,45 @@ export function ContinuousScanner({
         visionCapture.isBlankFrame ||
         (triggerSource === 'auto-pick' &&
           visionCapture.visibilityStatus === 'fog-or-severe-blur');
+      // Hybrid Privacy-First OCR: if repeating watermarks were detected AND cleaned locally,
+      // run OCR strictly on the ALREADY-CLEANED tight crop so sensitive stamps never enter OCR.
+      // Only skip OCR if watermark removal could not clear the frame safely.
+      const skipOcrBecauseWatermarked =
+        mode !== 'text-only' &&
+        visionCapture.hasWatermark &&
+        !visionCapture.watermarkRemoved;
 
       let parsed: ParsedMcqQuestion | null = null;
       let ocrDurationMs: number | undefined;
 
-      if (mode !== 'vision-fallback' && !skipOcrBecauseUnreadable) {
+      if (mode !== 'vision-fallback' && !skipOcrBecauseUnreadable && !skipOcrBecauseWatermarked) {
         try {
-          onStatusChange('ocr-scanning', 'Running local OCR on scan region...');
-          setOverlayHint('Reading text locally...');
+          onStatusChange(
+            'ocr-scanning',
+            visionCapture.watermarkRemoved
+              ? 'Reading cleaned question text locally...'
+              : 'Running local OCR on scan region...'
+          );
+          setOverlayHint(
+            visionCapture.watermarkRemoved
+              ? 'Reading cleaned text...'
+              : 'Reading text locally...'
+          );
           await yieldToNextPaint();
           if (!mountedRef.current || !isVideoElementReady(video)) return;
 
-          const ocrResult = await getOcrPipeline().recognizeVideoFrame(video, {
-            maxDimension: ocrMaxDim,
-            minConfidence: currentSettings.minOcrConfidence,
-            scanRegion: currentSettings.scanRegion,
-            objectFit: 'cover',
-            digitalZoom: digitalZoomScaleRef.current,
-          });
+          const ocrResult = visionCapture.watermarkRemoved
+            ? await getOcrPipeline().recognizeCleanedDataUrl(
+                visionCapture.dataUrl,
+                currentSettings.minOcrConfidence
+              )
+            : await getOcrPipeline().recognizeVideoFrame(video, {
+                maxDimension: ocrMaxDim,
+                minConfidence: currentSettings.minOcrConfidence,
+                scanRegion: currentSettings.scanRegion,
+                objectFit: 'contain',
+                digitalZoom: digitalZoomScaleRef.current,
+              });
 
           if (!mountedRef.current) return;
           if (ocrResult) {
@@ -1698,7 +1815,7 @@ export function ContinuousScanner({
         }
       }
 
-      if (visionCapture && parsed?.questionFocusBox) {
+      if (visionCapture && !visionCapture.watermarkRemoved && parsed?.questionFocusBox) {
         visionCapture = await cropVisionCaptureByFocusBox(
           visionCapture,
           parsed.questionFocusBox,
@@ -1735,7 +1852,7 @@ export function ContinuousScanner({
       viewportHeight: rect.height,
       videoWidth: video.videoWidth,
       videoHeight: video.videoHeight,
-      objectFit: 'cover',
+      objectFit: 'contain',
       digitalZoom: digitalZoomScaleRef.current,
     });
 
@@ -1863,21 +1980,21 @@ export function ContinuousScanner({
         setCameraSettingsSteps([]);
         onStatusChange('camera-starting', startCopy.statusDetail);
 
+        // Keep initial getUserMedia constraints strictly standard so mobile browsers
+        // never silently downgrade to 640x480 when rejecting non-standard keys.
         const preferredConstraints: MediaTrackConstraints = targetDeviceId
           ? {
               deviceId: { exact: targetDeviceId },
               width: { ideal: 1920, max: 3840 },
               height: { ideal: 1080, max: 2160 },
-              focusMode: { ideal: 'continuous' },
-              imageStabilization: { ideal: true },
-            } as unknown as MediaTrackConstraints
+              aspectRatio: { ideal: 16 / 9 },
+            }
           : {
               facingMode: { ideal: targetFacing },
               width: { ideal: 1920, max: 3840 },
               height: { ideal: 1080, max: 2160 },
-              focusMode: { ideal: 'continuous' },
-              imageStabilization: { ideal: true },
-            } as unknown as MediaTrackConstraints;
+              aspectRatio: { ideal: 16 / 9 },
+            };
 
         let acquiredStream: MediaStream | null = null;
         try {
@@ -1962,12 +2079,44 @@ export function ContinuousScanner({
               setSupportsTapFocus(canFocus);
               zoomRange = caps?.zoom ?? null;
 
+              const advCaps = caps as MediaTrackCapabilities & {
+                focusMode?: string[];
+                imageStabilization?: boolean;
+                exposureMode?: string[];
+                whiteBalanceMode?: string[];
+                sharpness?: { min?: number; max?: number; step?: number };
+              };
               const advConstraints: Record<string, unknown> = {};
-              if (caps?.focusMode?.includes('continuous')) {
+              if (advCaps?.focusMode?.includes('continuous')) {
                 advConstraints.focusMode = 'continuous';
               }
-              if (caps?.imageStabilization) {
+              if (advCaps?.exposureMode?.includes('continuous')) {
+                advConstraints.exposureMode = 'continuous';
+              }
+              if (advCaps?.whiteBalanceMode?.includes('continuous')) {
+                advConstraints.whiteBalanceMode = 'continuous';
+              }
+              if (advCaps?.imageStabilization) {
                 advConstraints.imageStabilization = true;
+              }
+              if (
+                advCaps?.sharpness &&
+                typeof advCaps.sharpness.min === 'number' &&
+                typeof advCaps.sharpness.max === 'number' &&
+                advCaps.sharpness.max > advCaps.sharpness.min
+              ) {
+                // Gently boost sensor sharpness for crisp laptop/document text without haloing
+                const span = advCaps.sharpness.max - advCaps.sharpness.min;
+                const rawSharp = advCaps.sharpness.min + span * 0.72;
+                const step =
+                  typeof advCaps.sharpness.step === 'number' && advCaps.sharpness.step > 0
+                    ? advCaps.sharpness.step
+                    : 0;
+                advConstraints.sharpness =
+                  step > 0
+                    ? advCaps.sharpness.min +
+                      Math.round((rawSharp - advCaps.sharpness.min) / step) * step
+                    : rawSharp;
               }
               if (Object.keys(advConstraints).length > 0) {
                 try {
@@ -1975,7 +2124,16 @@ export function ContinuousScanner({
                     advanced: [advConstraints] as unknown as MediaTrackConstraintSet[],
                   });
                 } catch {
-                  // Ignore if unsupported
+                  // Retry critical focus mode alone if combined advanced set was rejected
+                  if (advConstraints.focusMode) {
+                    try {
+                      await track.applyConstraints({
+                        advanced: [{ focusMode: advConstraints.focusMode }] as unknown as MediaTrackConstraintSet[],
+                      });
+                    } catch {
+                      // Ignore if unsupported
+                    }
+                  }
                 }
               }
             } catch {
@@ -2176,7 +2334,7 @@ export function ContinuousScanner({
         const newZoomedSig = sampleVideoSignature(
           v,
           settingsRef.current.scanRegion,
-          'cover',
+          'contain',
           digitalZoomScaleRef.current
         );
         if (newZoomedSig && !newZoomedSig.isBlank) {
@@ -2544,7 +2702,7 @@ export function ContinuousScanner({
           const signature = sampleVideoSignature(
             video,
             settingsRef.current.scanRegion,
-            'cover',
+            'contain',
             digitalZoomScaleRef.current
           );
           if (signature) {
@@ -2725,7 +2883,7 @@ export function ContinuousScanner({
         viewportHeight: rect.height,
         videoWidth: video?.videoWidth ?? 0,
         videoHeight: video?.videoHeight ?? 0,
-        objectFit: 'cover',
+        objectFit: 'contain',
         digitalZoom: digitalZoomScaleRef.current,
       });
 
@@ -2889,7 +3047,7 @@ export function ContinuousScanner({
     const sig = sampleVideoSignature(
       video,
       settings.scanRegion,
-      'cover',
+      'contain',
       digitalZoomScaleRef.current
     );
     if (sig) {
@@ -2992,19 +3150,36 @@ export function ContinuousScanner({
 
     onStatusChange('capturing-frame', 'Preparing uploaded practice image...');
     try {
-      const uploadVisionMaxDim = Math.min(settings.imageMaxDimension, 1024);
+      const uploadVisionMaxDim = Math.min(Math.max(settings.imageMaxDimension, 1280), 1280);
       let visionCapture = await captureImageBlobForVision(file, uploadVisionMaxDim);
       if (!mountedRef.current) return;
       let parsed: ParsedMcqQuestion | null = null;
       let ocrDurationMs: number | undefined;
 
-      if (settings.analysisMode !== 'vision-fallback') {
+      // Hybrid Privacy-First OCR: run OCR strictly on the ALREADY-CLEANED tight crop
+      // when repeating watermarks were erased locally; only skip if cleanup failed.
+      const skipUploadOcrForWatermark =
+        settings.analysisMode !== 'text-only' &&
+        visionCapture.hasWatermark &&
+        !visionCapture.watermarkRemoved;
+
+      if (settings.analysisMode !== 'vision-fallback' && !skipUploadOcrForWatermark) {
         try {
-          onStatusChange('ocr-scanning', 'Running local OCR on uploaded image...');
-          const ocrRes = await getOcrPipeline().recognizeImageBlob(file, {
-            maxDimension: settings.imageMaxDimension,
-            minConfidence: settings.minOcrConfidence,
-          });
+          onStatusChange(
+            'ocr-scanning',
+            visionCapture.watermarkRemoved
+              ? 'Reading cleaned question text locally...'
+              : 'Running local OCR on uploaded image...'
+          );
+          const ocrRes = visionCapture.watermarkRemoved
+            ? await getOcrPipeline().recognizeCleanedDataUrl(
+                visionCapture.dataUrl,
+                settings.minOcrConfidence
+              )
+            : await getOcrPipeline().recognizeImageBlob(file, {
+                maxDimension: settings.imageMaxDimension,
+                minConfidence: settings.minOcrConfidence,
+              });
           if (!mountedRef.current) return;
           parsed = ocrRes.parsed;
           ocrDurationMs = ocrRes.ocrDurationMs;
@@ -3013,7 +3188,7 @@ export function ContinuousScanner({
         }
       }
 
-      if (parsed?.questionFocusBox) {
+      if (!visionCapture.watermarkRemoved && parsed?.questionFocusBox) {
         visionCapture = await cropVisionCaptureByFocusBox(
           visionCapture,
           parsed.questionFocusBox,
@@ -3090,7 +3265,7 @@ export function ContinuousScanner({
       <div
         ref={viewportContainerRef}
         onPointerUp={handlePreviewPointerUp}
-        className="continuous-scanner-video relative w-full h-[84dvh] sm:h-[86dvh] lg:h-[88dvh] portrait:h-[90dvh] min-h-[420px] portrait:min-h-[640px] lg:min-h-[660px] bg-[#111827] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none"
+        className="continuous-scanner-video relative w-full h-[56dvh] sm:h-[68dvh] lg:h-[78dvh] min-h-[280px] sm:min-h-[420px] max-h-[820px] bg-[#0B0F17] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none"
       >
         <video
           ref={videoRef}
@@ -3112,7 +3287,9 @@ export function ContinuousScanner({
             transformOrigin: 'center center',
           }}
           aria-label="Continuous practice scanner live camera preview"
-          className={`w-full h-full object-cover bg-[#111827] will-change-transform transition-transform ${
+          className={`w-full h-full object-contain bg-[#0B0F17] ${
+            digitalZoomScale > 1.001 ? 'will-change-transform' : ''
+          } transition-transform ${
             isScrubbingZoom ? 'duration-0' : 'duration-200 ease-out'
           } ${isLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
         />

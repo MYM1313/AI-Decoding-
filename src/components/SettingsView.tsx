@@ -134,20 +134,20 @@ export function SettingsView({
 
         <hr className="border-[#E5E7EB]" />
 
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="max-w-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-6">
+          <div className="min-w-0 flex-1">
             <label htmlFor="analysis-mode-select" className="text-sm font-medium text-[#171717]">
               AI Request Mode
             </label>
             <p className="text-xs text-[#52525B] mt-0.5">
-              Smart Hybrid sends compact local OCR text first and only sends cropped images when OCR confidence is low.
+              Smart Hybrid removes repeating watermarks locally, sends scrubbed text first, and only sends a spotless tight crop when OCR is incomplete.
             </p>
           </div>
           <select
             id="analysis-mode-select"
             value={settings.analysisMode ?? 'smart-hybrid'}
             onChange={(e) => updateField('analysisMode', e.target.value as AnalysisMode)}
-            className="min-h-[44px] rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-sm text-[#171717]"
+            className="w-full sm:w-64 shrink-0 min-h-[44px] rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-sm text-[#171717]"
           >
             <option value="smart-hybrid">Smart Hybrid (Recommended)</option>
             <option value="text-only">Text Only (Lowest tokens)</option>
@@ -161,7 +161,7 @@ export function SettingsView({
               Output Token Budget
             </label>
             <p className="text-xs text-[#52525B] mt-0.5">
-              Caps AI response length per question to keep answers fast and token-efficient.
+              Caps standard AI response length; easy questions automatically use a fast compact tier while difficult math gets extra verification budget.
             </p>
           </div>
           <select
@@ -484,6 +484,29 @@ export function SettingsView({
             checked={settings.retainImagesOnRequest}
             onChange={(e) => updateField('retainImagesOnRequest', e.target.checked)}
             className="w-5 h-5 accent-[#6D5DFB] rounded"
+          />
+        </div>
+
+        <hr className="border-[#E5E7EB]" />
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-6">
+          <div className="min-w-0 flex-1">
+            <label htmlFor="privacy-blocklist-input" className="text-sm font-medium text-[#171717]">
+              Hide Sensitive Words / Codes (Optional)
+            </label>
+            <p className="text-xs text-[#52525B] mt-0.5">
+              Comma-separated names, roll numbers, or IDs stripped locally before any text leaves this device. Stored only on this device.
+            </p>
+          </div>
+          <input
+            id="privacy-blocklist-input"
+            type="text"
+            value={settings.privacyBlocklist ?? ''}
+            onChange={(e) => updateField('privacyBlocklist', e.target.value)}
+            placeholder="e.g. name, 4521624632"
+            autoComplete="off"
+            spellCheck={false}
+            className="w-full sm:w-64 shrink-0 min-h-[44px] rounded-xl border border-[#E5E7EB] bg-[#F7F8FA] px-3 py-2 text-sm text-[#171717] placeholder:text-[#9CA3AF]"
           />
         </div>
 

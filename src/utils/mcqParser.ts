@@ -429,6 +429,218 @@ function expandInlineOptions(lines: InternalLine[]): InternalLine[] {
   return expanded;
 }
 
+const SELECT_OPTION_HEADER_RE =
+  /^(?:[^a-z0-9]{0,3})?(?:select|seiect|choose|pick)\s+(?:an\s+)?opti(?:o|0|c)n\b.*$/i;
+
+const SHORT_VALID_OPTION_WORDS = new Set([
+  'a', 'i', 'is', 'am', 'an', 'as', 'at', 'be', 'by', 'do', 'go', 'he', 'if',
+  'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
+]);
+
+/**
+ * Strips leading OCR-garbled radio-button circle artifacts (e.g. "○ is", "© None of the above.",
+ * "~O has", "]is", "O are") strictly inside an unlabeled option block following "Select an option".
+ */
+function stripRadioArtifactFromOptionLine(raw: string): string {
+  let s = raw.trim();
+  // Empty circular/bracket radio placeholders followed by whitespace, e.g. "() is", "[] are", "O are"
+  s = s.replace(/^(?:\(\s*\)|\[\s*\]|\{\s*\})\s+/, '');
+  // Leading circle/bullet/checkbox symbols & OCR-garbled radio glyphs (preserving math signs like -5, +10, (-1, 2))
+  s = s.replace(/^[○◦●◎◯◉◌©®•·▪▸▹■□◇◈~`^|*@&\\/#]+(?:\s*)/g, '');
+  // Closing bracket glued to lowercase option word (e.g. "]is" -> "is")
+  s = s.replace(/^[)\]}]+\s*(?=[a-zA-Z])/, '');
+  // Single OCR-misread circle glyph before whitespace (e.g. "O are", "0 is", "o has", "Q is")
+  s = s.replace(/^[OoQq0]\s+(?=\S)/, '');
+  // Stray single lowercase letter + whitespace before a short lowercase verb (e.g. "k i ]is")
+  s = s.replace(/^(?:[a-z]\s+){1,2}[)\]]?\s*(?=(?:is|are|has|was|were|have|had|will|can|may|not|all|none)\b)/i, '');
+  // Strip trailing punctuation-only junk
+  s = s.replace(/\s+[|[\]{}_]+$/, '').trim();
+  return s;
+}
+
+function isLikelyRadioNoiseLine(cleaned: string): boolean {
+  if (!cleaned) return true;
+  if (/^(?:select|seiect|choose|pick)\s+(?:an\s+)?opti(?:o|0|c)n\b/i.test(cleaned)) return true;
+  if (/^(?:clear\s+re(?:s|sp|spo|spon|spons|sponse|sponsc)?|revisit\s+la(?:t|te|ter)?|finish\s+assessment|previous|next)\b/i.test(cleaned)) {
+    return true;
+  }
+  if (/\b(?:mettl|online\s+assessment|country\s+code\s+while\s+dialing|contact\s+us|tact\s+us)\b/i.test(cleaned)) {
+    return true;
+  }
+  if (/^[+I]?\s*(?:91[\s-]?)?\d{5}[\s-]?\d{5}$/.test(cleaned)) return true;
+  if (/^[^a-zA-Z0-9]+$/.test(cleaned)) return true;
+  // Standalone OCR-misread radio-button circles (e.g. "o", "O", "[e)", "(e)", "(o)", "(0)", "[o]", "e)", "o)", "©")
+  // Preserve bare numeric option "0" for math questions.
+  if (
+    cleaned !== '0' &&
+    /^(?:[oO]|[([{\s]*[eEoO0cC@©®°•·][)\]}\s]*|[([{\s]*[eEoO0cC@©®0][)\]}]+|[([{]+[eEoO0cC@©®0][)\]}\s]*)$/.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  const lower = cleaned.toLowerCase();
+  if (cleaned.length <= 2 && !/^[+\-]?\d+$/.test(cleaned) && !SHORT_VALID_OPTION_WORDS.has(lower) && !/^[a-z]$/i.test(cleaned)) {
+    return true;
+  }
+  // Ignore stray OCR icon noise like "k i" or "D -"
+  if (/^(?:[a-zA-Z]\s+){1,2}[a-zA-Z\-–—]?$/.test(cleaned) && !SHORT_VALID_OPTION_WORDS.has(lower.replace(/\s+/g, ''))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Converts split-screen online-assessment exam portal lines containing a
+ * "Select an option" marker (e.g. Mettl / CUCET) followed by unlabeled
+ * radio-button option cards into cleanly labeled A./B./C./D. options so
+ * the standard MCQ segmenter, validator, and AI fast path work seamlessly.
+ */
+function normalizeSplitScreenUnlabeledOptions(lines: InternalLine[]): InternalLine[] {
+  const result: InternalLine[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    // Handle case where OCR merged "Question 4 ... Revisit Later ... Select an option ... Clear Response"
+    const inlineSelectIdx = line.text.search(/(?:select|seiect|choose|pick)\s+(?:an\s+)?opti(?:o|0|c)n\b/i);
+    if (inlineSelectIdx > 0 && !SELECT_OPTION_HEADER_RE.test(line.text)) {
+      const before = line.text
+        .slice(0, inlineSelectIdx)
+        .replace(/\b(?:qq|qo|0q|oo)?\s*revisit\s+later\b.*$/i, '')
+        .trim();
+      if (before && !isDistractionOrUiLine(before, line.bbox)) {
+        result.push({ ...line, text: before });
+      }
+      // Treat the rest as a "Select an option" header
+      i += 1;
+      const optionCandidates: InternalLine[] = [];
+      let alreadyLabeled = false;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (QUESTION_HEADER_RE.test(next.text) || /\?$/.test(next.text)) break;
+        if (LETTER_OPTION_START_RE.test(next.text)) {
+          alreadyLabeled = true;
+          optionCandidates.push(next);
+          i += 1;
+          continue;
+        }
+        const cleaned = stripRadioArtifactFromOptionLine(next.text);
+        if (!isLikelyRadioNoiseLine(cleaned)) {
+          optionCandidates.push({ ...next, text: cleaned });
+        }
+        i += 1;
+      }
+      if (alreadyLabeled || optionCandidates.length < 2 || optionCandidates.length > 6) {
+        result.push(...optionCandidates);
+      } else {
+        optionCandidates.forEach((opt, idx) => {
+          const letter = String.fromCharCode(65 + idx);
+          result.push({ ...opt, text: `${letter}. ${opt.text}` });
+        });
+      }
+      continue;
+    }
+
+    if (SELECT_OPTION_HEADER_RE.test(line.text)) {
+      i += 1;
+      const optionCandidates: InternalLine[] = [];
+      let alreadyLabeled = false;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (QUESTION_HEADER_RE.test(next.text) && optionCandidates.length >= 2) break;
+        if (SELECT_OPTION_HEADER_RE.test(next.text)) break;
+        if (LETTER_OPTION_START_RE.test(next.text)) {
+          alreadyLabeled = true;
+          optionCandidates.push(next);
+          i += 1;
+          continue;
+        }
+        const cleaned = stripRadioArtifactFromOptionLine(next.text);
+        if (!isLikelyRadioNoiseLine(cleaned)) {
+          optionCandidates.push({ ...next, text: cleaned });
+        }
+        i += 1;
+      }
+      if (alreadyLabeled || optionCandidates.length < 2 || optionCandidates.length > 6) {
+        result.push(...optionCandidates);
+      } else {
+        optionCandidates.forEach((opt, idx) => {
+          const letter = String.fromCharCode(65 + idx);
+          result.push({ ...opt, text: `${letter}. ${opt.text}` });
+        });
+      }
+      continue;
+    }
+
+    // Also strip trailing inline "QQ Revisit Later" / "& Clear Response" if glued to a stem line
+    const scrubbed = line.text
+      .replace(/\s+(?:qq|qo|0q|oo|&|©|®|\W){0,3}\s*revisit\s+later\b.*$/i, '')
+      .replace(/\s+(?:&|©|®|\W){0,3}\s*clear\s+respons[ec]?\b.*$/i, '')
+      .trim();
+    if (scrubbed && !isDistractionOrUiLine(scrubbed, line.bbox)) {
+      result.push(scrubbed === line.text ? line : { ...line, text: scrubbed });
+    }
+    i += 1;
+  }
+
+  return result;
+}
+
+/**
+ * Removes lines composed exclusively of repeating watermark stamp tokens
+ * (e.g. a student name, roll number, or 7-12 digit ID tiled 3+ times across
+ * the screen). Purely frequency-based — never hardcodes any specific name/ID.
+ */
+function stripRepeatingWatermarkLines(lines: InternalLine[]): InternalLine[] {
+  if (lines.length < 4) return lines;
+
+  const tokenCounts = new Map<string, number>();
+  const lineTokensList: string[][] = [];
+
+  for (const item of lines) {
+    const rawTokens = item.text
+      .toLowerCase()
+      .split(/\s+/)
+      .map((t) => t.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ''))
+      .filter((t) => t.length >= 4);
+    const uniqueInLine = new Set(rawTokens);
+    lineTokensList.push(rawTokens);
+    for (const tok of uniqueInLine) {
+      tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
+    }
+  }
+
+  const watermarkTokens = new Set<string>();
+  for (const [tok, count] of tokenCounts.entries()) {
+    const isLongNumericStamp = /^\d{7,14}$/.test(tok) && count >= 2;
+    const isRepeatedWordStamp =
+      /^[a-z][a-z0-9._-]{2,}$/.test(tok) &&
+      count >= 3 &&
+      !/^(?:question|select|option|none|above|below|which|what|from|that|this|with|have|were|been|does|true|false)$/.test(
+        tok
+      );
+    if (isLongNumericStamp || isRepeatedWordStamp) {
+      watermarkTokens.add(tok);
+    }
+  }
+
+  if (watermarkTokens.size === 0) return lines;
+
+  return lines.filter((item, idx) => {
+    const toks = lineTokensList[idx];
+    if (toks.length === 0) return true;
+    const isProtected =
+      QUESTION_HEADER_RE.test(item.text) ||
+      LETTER_OPTION_START_RE.test(item.text) ||
+      SELECT_OPTION_HEADER_RE.test(item.text) ||
+      /\?$/.test(item.text);
+    if (isProtected) return true;
+    const wmCount = toks.filter((t) => watermarkTokens.has(t)).length;
+    return wmCount / toks.length < 0.7;
+  });
+}
+
 /**
  * Filters standalone page numbers, browser tab/URL chrome, mobile notification clutter,
  * UI navigation buttons, and spatial top/bottom edge bars so they do not pollute stems.
@@ -540,12 +752,42 @@ export function isDistractionOrUiLine(line: string, bbox?: NormalizedBoundingBox
     return true;
   }
 
-  // Standalone quiz/portal UI controls and counters
+  // Standalone quiz/portal UI controls and counters (including Mettl / CUCET split-screen portals)
   if (
-    /^(?:previous|prev|next|submit|save\s*&\s*next|skip|mark\s+for\s+review|flag\s+question|clear\s+response|back\s+to\s+questions?|finish\s+attempt|review\s+answers?|calculator|instructions?|show\s+hint|hint)\s*[<>→←]?$/i.test(
+    /^(?:previous|prev|next|submit|save\s*&\s*next|skip|mark\s+for\s+review|flag\s+question|clear\s+response|revisit\s+later|finish\s+assessment|back\s+to\s+questions?|finish\s+attempt|review\s+answers?|calculator|instructions?|show\s+hint|hint)\s*[<>→←|]?\s*$/i.test(
       trimmed
     )
   ) {
+    return true;
+  }
+  if (/^(?:[^a-z0-9]{0,4}|qq|qo|0q|oo|&|©|®)?\s*(?:revisit\s+la(?:t|te|ter)?|clear\s+re(?:s|sp|spo|spon|spons|sponse|sponsc)?|finish\s+assessment)\b.*$/i.test(trimmed) && trimmed.length < 40) {
+    return true;
+  }
+  if (/^(?:previous|prev)\s*[|/\-]\s*next\s*$/i.test(trimmed) || /^prev(?:ious)?\s+next$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^(?:saved\s*[:\-]\s*\d+\s*(?:sec|second|min|minute|hr|hour)s?\s*a(?:go)?|assessment\s*time\s*[:\-]?\s*[\d:]+)\b.*$/i.test(trimmed)) {
+    return true;
+  }
+  if (
+    /\b(?:saved\s*:\s*\d+\s*(?:sec|second|min|minute|hr|hour)s?\s*a(?:go)?|assessment\s*time\s*:\s*\d{1,2}:\d{2}|finish\s+assessment)\b/i.test(
+      trimmed
+    ) &&
+    !/\?/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (/^(?:cucet\s+mock\b|\d+\.\s*mock\s+[a-z\s]{2,25}|mettl\s+online\s+assessment\b)/i.test(trimmed)) {
+    return true;
+  }
+  if (/\b(?:mettl\s+online\s+assessment|please\s+add\s+country\s+code\s+while\s+dialing|contact\s+us\s*\(|tact\s+us\s*\()\b/i.test(trimmed)) {
+    return true;
+  }
+  if (/^(?:[+I]\s*)?(?:91[\s-]?)?\d{5}[\s-]?\d{5}$/.test(trimmed) || /^[+]\d{1,3}[\s-]?\d{4,6}[\s-]?\d{4,6}$/.test(trimmed)) {
+    return true;
+  }
+  // Question palette strip like "< 1 2 3 4 5 >" or "1 2 3 4 5"
+  if (/^[<‹]?\s*(?:\d+\s+){2,}\d+\s*[>›]?$/.test(trimmed)) {
     return true;
   }
   if (/^(?:time\s*(?:remaining|left)|timer|score|points|marks)\s*[:\-]?\s*[\d:/\sA-Za-z]{0,20}$/i.test(trimmed)) {
@@ -1282,10 +1524,14 @@ export function parseMcqFromOcr(
           .filter((item) => item.text.length > 0 && !isDistractionOrUiLine(item.text));
 
   // Filter narrow disconnected right/left sidebars (e.g. phone screen beside main display) before segmentation
+  // Skip edge-clutter stripping on split-screen exam portals ("Select an option") so right-pane radio cards stay intact.
+  const isSplitScreenPortal = sourceLines.some((l) =>
+    /(?:select|seiect|choose|pick)\s+(?:an\s+)?opti(?:o|0|c)n\b/i.test(l.text)
+  );
   const mainBodyLines = sourceLines.filter(
     (l) => l.bbox && l.bbox.x <= 0.52 && l.bbox.x + l.bbox.width >= 0.25
   );
-  if (mainBodyLines.length >= 3) {
+  if (!isSplitScreenPortal && mainBodyLines.length >= 3) {
     const mainBodyMinX = Math.min(...mainBodyLines.map((l) => l.bbox!.x));
     sourceLines = sourceLines.filter((l) => {
       if (!l.bbox) return true;
@@ -1321,7 +1567,9 @@ export function parseMcqFromOcr(
   }
 
   const expandedLines = expandInlineOptions(sourceLines);
-  const candidateBlocks = segmentCandidates(expandedLines);
+  const dewatermarkedLines = stripRepeatingWatermarkLines(expandedLines);
+  const splitPortalLines = normalizeSplitScreenUnlabeledOptions(dewatermarkedLines);
+  const candidateBlocks = segmentCandidates(splitPortalLines);
   const evaluated = candidateBlocks.map((block) =>
     evaluateCandidate(block, confidence, minConfidence)
   );
@@ -1706,3 +1954,118 @@ export function canTriggerAiAnalysis(params: {
   }
   return { allowed: true };
 }
+
+/**
+ * Parses a comma- or newline-separated user privacy blocklist (names, roll numbers, codes)
+ * into clean lowercase terms of length >= 3.
+ */
+export function parsePrivacyBlocklist(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\n,;]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 3)
+    )
+  );
+}
+
+function escapeRegexChars(term: string): string {
+  return term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Returns true if the supplied text contains any user-specified sensitive blocklist term.
+ */
+export function containsSensitiveBlocklistTerm(text: string, blocklist?: string): boolean {
+  if (!text || !blocklist) return false;
+  const terms = parsePrivacyBlocklist(blocklist);
+  if (terms.length === 0) return false;
+  const lower = text.toLowerCase();
+  return terms.some((term) => lower.includes(term.toLowerCase()));
+}
+
+/**
+ * Scrubs sensitive identifiers locally before any OCR text leaves the device:
+ * - Email addresses
+ * - International/formatted phone numbers
+ * - Standalone 8-14 digit IDs / roll codes (preserving math, currency, unit & population numbers)
+ * - Optional user-configured blocklist terms (names, codes, roll numbers)
+ */
+export function scrubSensitiveText(text: string, blocklist?: string): string {
+  if (!text) return text;
+  let out = text;
+
+  // 1) Emails
+  out = out.replace(/\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/g, '');
+
+  // 2) Phone numbers with country code or 5-5 split
+  out = out.replace(/(?:\+\d{1,3}[\s-]?)?\b\d{5}[\s-]\d{5}\b/g, '');
+  out = out.replace(/\+\d{1,3}[\s-]?\d{3,4}[\s-]?\d{3,4}[\s-]?\d{0,4}\b/g, '');
+
+  // 3) Standalone 8-14 digit IDs / roll codes (skip math/currency/population/unit contexts)
+  out = out.replace(
+    /(^|[\s([,;:|])(\d{8,14})(?=$|[\s)\],.;:|])/gm,
+    (full, prefix: string, _digits: string, offset: number, source: string) => {
+      const before = source.slice(Math.max(0, offset - 24), offset).toLowerCase();
+      const after = source.slice(offset + full.length, offset + full.length + 24).toLowerCase();
+      const isMathOrUnitContext =
+        /(?:[$₹€£¥=+\-*/^]|population|budget|revenue|profit|cost|price|distance|speed|value|sum|product|salary|income)\s*$/.test(
+          before
+        ) ||
+        /^\s*(?:[=+\-*/^%]|dollars?|rupees?|meters?|metres?|km|cm|mm|kg|grams?|seconds?|sec|hours?|hr|years?|people|inhabitants?|units?|bytes?|bits?|hz|khz|mhz|ghz)/.test(
+          after
+        );
+      if (isMathOrUnitContext) {
+        return full;
+      }
+      return prefix;
+    }
+  );
+
+  // 4) Optional user-configured blocklist terms (whole-word/substring case-insensitive)
+  const terms = parsePrivacyBlocklist(blocklist);
+  for (const term of terms) {
+    const pattern = new RegExp(`(?<![a-zA-Z0-9])${escapeRegexChars(term)}(?![a-zA-Z0-9])`, 'gi');
+    out = out.replace(pattern, '');
+  }
+
+  return out
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Applies scrubSensitiveText uniformly across outgoing question, options, and recognizedText fields.
+ */
+export function scrubSensitiveQuestionPayload(
+  payload: {
+    question?: string;
+    options?: string[];
+    recognizedText?: string;
+  },
+  blocklist?: string
+): {
+  question?: string;
+  options?: string[];
+  recognizedText?: string;
+} {
+  return {
+    question:
+      typeof payload.question === 'string'
+        ? scrubSensitiveText(payload.question, blocklist)
+        : undefined,
+    options: Array.isArray(payload.options)
+      ? payload.options.map((opt) => scrubSensitiveText(opt, blocklist)).filter(Boolean)
+      : undefined,
+    recognizedText:
+      typeof payload.recognizedText === 'string'
+        ? scrubSensitiveText(payload.recognizedText, blocklist)
+        : undefined,
+  };
+}
+
