@@ -1,13 +1,19 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { CompanionConnectionState, ReceivedStudyContent } from '../../types/companion';
+import {
+  normalizeScannerLivePhase,
+  type ScannerLiveStatusState,
+} from '../../utils/scannerLiveStatus';
 import { syncDiagnostics } from '../companion/syncDiagnostics';
 import { SessionSyncQueue } from '../companion/syncSequencer';
 import { getSupabaseClient } from './supabaseClient';
 import {
   mapSyncedStudyItemRow,
   normalizePairingCode,
+  publishStudySessionLiveStatus,
   publishSyncedStudyItem,
   toReceivedStudyContent,
+  updateCompanionLiveStatusToggle,
 } from './studySyncRepository';
 
 export { normalizePairingCode };
@@ -21,9 +27,14 @@ export function getChannelNameForSession(sessionId: string): string {
   return `study_session_${sessionId}`;
 }
 
+export function getLiveStatusChannelName(sessionId: string): string {
+  return `study_live_status_${sessionId}`;
+}
+
 export interface CompanionSubscriptionCallbacks {
   onContent: (content: ReceivedStudyContent) => void;
   onStatusChange: (state: CompanionConnectionState, detail?: string) => void;
+  onLiveStatusChange?: (liveStatus: ScannerLiveStatusState) => void;
   onSubscribed?: () => void;
   onResumed?: () => void;
   onRevoked?: (reason?: string) => void;
@@ -137,7 +148,15 @@ export function subscribeToAuthorizedStudySession(
           (payload) => {
             if (disposed || seq !== receiverSubscriptionSeq) return;
             const updated = payload?.new as
-              | { status?: string; sync_authorized?: boolean; revoked_at?: string | null }
+              | {
+                  status?: string;
+                  sync_authorized?: boolean;
+                  revoked_at?: string | null;
+                  scanner_live_status?: string | null;
+                  scanner_live_detail?: string | null;
+                  scanner_live_visible?: boolean | null;
+                  scanner_live_updated_at?: string | null;
+                }
               | undefined;
             if (!updated) return;
 
@@ -155,6 +174,54 @@ export function subscribeToAuthorizedStudySession(
                 typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connected'
               );
             }
+
+            if (
+              typeof updated.scanner_live_status === 'string' ||
+              typeof updated.scanner_live_detail === 'string' ||
+              typeof updated.scanner_live_visible === 'boolean'
+            ) {
+              callbacks.onLiveStatusChange?.({
+                phase: normalizeScannerLivePhase(updated.scanner_live_status),
+                detail: (updated.scanner_live_detail || '').trim() || 'Ready · Scanning',
+                visible:
+                  typeof updated.scanner_live_visible === 'boolean'
+                    ? updated.scanner_live_visible
+                    : true,
+                updatedAt: updated.scanner_live_updated_at || new Date().toISOString(),
+              });
+            }
+          }
+        )
+        .on(
+          'broadcast',
+          { event: 'scanner_status' },
+          (msg) => {
+            if (disposed || seq !== receiverSubscriptionSeq) return;
+            const p = msg?.payload as Partial<ScannerLiveStatusState> | undefined;
+            if (!p || typeof p.detail !== 'string') return;
+            callbacks.onLiveStatusChange?.({
+              phase: normalizeScannerLivePhase(p.phase),
+              detail: p.detail,
+              visible: typeof p.visible === 'boolean' ? p.visible : true,
+              updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+              conciseAnswer: typeof p.conciseAnswer === 'string' ? p.conciseAnswer : undefined,
+              isUncertain: typeof p.isUncertain === 'boolean' ? p.isUncertain : undefined,
+            });
+          }
+        )
+        .on(
+          'broadcast',
+          { event: 'status_toggle' },
+          (msg) => {
+            if (disposed || seq !== receiverSubscriptionSeq) return;
+            const p = msg?.payload as { visible?: boolean; updatedAt?: string } | undefined;
+            if (!p || typeof p.visible !== 'boolean') return;
+            callbacks.onLiveStatusChange?.({
+              phase: 'idle',
+              detail: '',
+              visible: p.visible,
+              updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+            });
           }
         )
         .on(
@@ -270,9 +337,24 @@ export function subscribeToHostSessionDevices(
             table: 'study_sessions',
             filter: `id=eq.${sessionId}`,
           },
-          () => {
+          (payload) => {
             if (!disposed && seq === hostSubscriptionSeq) {
               onDevicesChanged('session');
+              const updated = payload?.new as { scanner_live_visible?: boolean | null } | undefined;
+              if (typeof updated?.scanner_live_visible === 'boolean') {
+                notifyHostToggleListeners(sessionId, updated.scanner_live_visible);
+              }
+            }
+          }
+        )
+        .on(
+          'broadcast',
+          { event: 'status_toggle' },
+          (msg) => {
+            if (disposed || seq !== hostSubscriptionSeq) return;
+            const p = msg?.payload as { visible?: boolean } | undefined;
+            if (typeof p?.visible === 'boolean') {
+              notifyHostToggleListeners(sessionId, p.visible);
             }
           }
         )
@@ -371,4 +453,144 @@ export async function syncStudyContentToAuthorizedSession(
       onError: reject,
     });
   });
+}
+
+// Shared fixed-topic Realtime Broadcast channels for sub-50ms live scanner status + toggle sync
+const liveBroadcastChannels = new Map<string, { channel: RealtimeChannel; ready: boolean }>();
+const hostToggleListeners = new Map<string, Set<(visible: boolean) => void>>();
+
+function notifyHostToggleListeners(sessionId: string, visible: boolean): void {
+  const listeners = hostToggleListeners.get(sessionId);
+  if (!listeners) return;
+  for (const fn of listeners) {
+    try {
+      fn(visible);
+    } catch {
+      // Ignore UI callback errors
+    }
+  }
+}
+
+export function subscribeLiveStatusChannel(
+  sessionId: string,
+  handlers: {
+    onScannerStatus?: (state: ScannerLiveStatusState) => void;
+    onToggleChange?: (visible: boolean, updatedAt: string) => void;
+  }
+): () => void {
+  const supabase = getSupabaseClient();
+  const topic = getLiveStatusChannelName(sessionId);
+  let active = true;
+
+  const exactChannel = supabase.channel(topic, {
+    config: { broadcast: { self: false } },
+  });
+
+  const entry = { channel: exactChannel, ready: false };
+  liveBroadcastChannels.set(sessionId, entry);
+
+  exactChannel
+    .on('broadcast', { event: 'scanner_status' }, (msg) => {
+      if (!active) return;
+      const p = msg?.payload as Partial<ScannerLiveStatusState> | undefined;
+      if (!p || typeof p.detail !== 'string') return;
+      handlers.onScannerStatus?.({
+        phase: normalizeScannerLivePhase(p.phase),
+        detail: p.detail,
+        visible: typeof p.visible === 'boolean' ? p.visible : true,
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+        conciseAnswer: typeof p.conciseAnswer === 'string' ? p.conciseAnswer : undefined,
+        isUncertain: typeof p.isUncertain === 'boolean' ? p.isUncertain : undefined,
+      });
+    })
+    .on('broadcast', { event: 'status_toggle' }, (msg) => {
+      if (!active) return;
+      const p = msg?.payload as { visible?: boolean; updatedAt?: string } | undefined;
+      if (!p || typeof p.visible !== 'boolean') return;
+      const updatedAt = typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString();
+      handlers.onToggleChange?.(p.visible, updatedAt);
+      notifyHostToggleListeners(sessionId, p.visible);
+    })
+    .subscribe((status) => {
+      if (!active) return;
+      entry.ready = status === 'SUBSCRIBED';
+    });
+
+  return () => {
+    active = false;
+    if (liveBroadcastChannels.get(sessionId)?.channel === exactChannel) {
+      liveBroadcastChannels.delete(sessionId);
+    }
+    void supabase.removeChannel(exactChannel).catch(() => undefined);
+  };
+}
+
+export function subscribeHostStatusToggleUpdates(
+  sessionId: string,
+  listener: (visible: boolean) => void
+): () => void {
+  let set = hostToggleListeners.get(sessionId);
+  if (!set) {
+    set = new Set();
+    hostToggleListeners.set(sessionId, set);
+  }
+  set.add(listener);
+  return () => {
+    const cur = hostToggleListeners.get(sessionId);
+    if (!cur) return;
+    cur.delete(listener);
+    if (cur.size === 0) {
+      hostToggleListeners.delete(sessionId);
+    }
+  };
+}
+
+/**
+ * Publishes live scanner status + toggle visibility in real time via both fast Broadcast
+ * and persisted study_sessions update (gracefully falls back to Broadcast if DB migration pending).
+ */
+export async function syncLiveScannerStatus(
+  sessionId: string,
+  state: ScannerLiveStatusState
+): Promise<void> {
+  if (!sessionId) return;
+
+  const existing = liveBroadcastChannels.get(sessionId);
+  if (existing?.ready) {
+    void existing.channel
+      .send({
+        type: 'broadcast',
+        event: 'scanner_status',
+        payload: state,
+      })
+      .catch(() => undefined);
+  }
+
+  await publishStudySessionLiveStatus(sessionId, state);
+}
+
+/**
+ * Sends a toggle visibility update from either Companion or Host in real time.
+ */
+export async function syncLiveStatusToggleBidirectional(params: {
+  sessionId: string;
+  visible: boolean;
+  deviceId?: string;
+  deviceCredential?: string;
+}): Promise<void> {
+  if (!params.sessionId) return;
+  const updatedAt = new Date().toISOString();
+
+  const existing = liveBroadcastChannels.get(params.sessionId);
+  if (existing?.ready) {
+    void existing.channel
+      .send({
+        type: 'broadcast',
+        event: 'status_toggle',
+        payload: { visible: params.visible, updatedAt },
+      })
+      .catch(() => undefined);
+  }
+
+  await updateCompanionLiveStatusToggle(params);
 }

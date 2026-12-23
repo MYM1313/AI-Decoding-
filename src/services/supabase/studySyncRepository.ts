@@ -20,6 +20,11 @@ import {
   nextSyncSequence,
 } from '../companion/syncSequencer';
 
+import {
+  normalizeScannerLivePhase,
+  type ScannerLiveStatusState,
+} from '../../utils/scannerLiveStatus';
+
 interface StudySessionRow {
   id: string;
   host_user_id: string;
@@ -30,6 +35,10 @@ interface StudySessionRow {
   created_at: string;
   expires_at: string;
   revoked_at: string | null;
+  scanner_live_status?: string | null;
+  scanner_live_detail?: string | null;
+  scanner_live_visible?: boolean | null;
+  scanner_live_updated_at?: string | null;
 }
 
 interface PairedDeviceRow {
@@ -110,6 +119,13 @@ function mapStudySessionRow(row: StudySessionRow): StudySessionRecord {
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
+    scannerLiveStatus: row.scanner_live_status
+      ? normalizeScannerLivePhase(row.scanner_live_status)
+      : undefined,
+    scannerLiveDetail: row.scanner_live_detail ?? undefined,
+    scannerLiveVisible:
+      typeof row.scanner_live_visible === 'boolean' ? row.scanner_live_visible : undefined,
+    scannerLiveUpdatedAt: row.scanner_live_updated_at ?? undefined,
   };
 }
 
@@ -716,5 +732,109 @@ export async function validateCompanionViaRpc(
     syncAuthorized:
       typeof parsed.syncAuthorized === 'boolean' ? parsed.syncAuthorized : undefined,
     expiresAt: typeof parsed.expiresAt === 'string' ? parsed.expiresAt : undefined,
+    scannerLiveStatus: parsed.scannerLiveStatus
+      ? normalizeScannerLivePhase(parsed.scannerLiveStatus)
+      : undefined,
+    scannerLiveDetail:
+      typeof parsed.scannerLiveDetail === 'string' ? parsed.scannerLiveDetail : undefined,
+    scannerLiveVisible:
+      typeof parsed.scannerLiveVisible === 'boolean' ? parsed.scannerLiveVisible : undefined,
+    scannerLiveUpdatedAt:
+      typeof parsed.scannerLiveUpdatedAt === 'string' ? parsed.scannerLiveUpdatedAt : undefined,
   };
+}
+
+let liveStatusColumnsSupported: boolean | null = null;
+let liveToggleRpcSupported: boolean | null = null;
+
+function isMissingColumnOrFunctionError(err: PostgrestError | null): boolean {
+  if (!err) return false;
+  const lower = (err.message || '').toLowerCase();
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    err.code === '42883' ||
+    err.code === 'PGRST202' ||
+    lower.includes('could not find the') ||
+    lower.includes('does not exist')
+  );
+}
+
+/**
+ * Persists real-time scanner status & preview-toggle state to study_sessions so connected
+ * companion devices receive instant Postgres Changes updates and recover state on refresh.
+ */
+export async function publishStudySessionLiveStatus(
+  sessionId: string,
+  state: ScannerLiveStatusState
+): Promise<boolean> {
+  if (!sessionId || liveStatusColumnsSupported === false) {
+    return false;
+  }
+  try {
+    const auth = await ensureAuthenticatedSession();
+    if (!auth.userId) return false;
+    const supabase = getSupabaseClient();
+
+    const { error } = await supabase
+      .from('study_sessions')
+      .update({
+        scanner_live_status: state.phase,
+        scanner_live_detail: state.detail.slice(0, 140),
+        scanner_live_visible: state.visible,
+        scanner_live_updated_at: state.updatedAt || new Date().toISOString(),
+      })
+      .eq('id', sessionId)
+      .eq('host_user_id', auth.userId);
+
+    if (error) {
+      if (isMissingColumnOrFunctionError(error)) {
+        liveStatusColumnsSupported = false;
+      }
+      return false;
+    }
+
+    liveStatusColumnsSupported = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Syncs the preview status toggle cleanly from either Host or paired Companion device via RPC.
+ */
+export async function updateCompanionLiveStatusToggle(params: {
+  sessionId: string;
+  visible: boolean;
+  deviceId?: string;
+  deviceCredential?: string;
+}): Promise<boolean> {
+  if (!params.sessionId || liveToggleRpcSupported === false) {
+    return false;
+  }
+  try {
+    const auth = await ensureAuthenticatedSession();
+    if (!auth.userId) return false;
+    const supabase = getSupabaseClient();
+
+    const { error } = await supabase.rpc('update_companion_live_status_toggle', {
+      p_session_id: params.sessionId,
+      p_visible: params.visible,
+      p_device_id: params.deviceId ?? null,
+      p_device_credential: params.deviceCredential ?? null,
+    });
+
+    if (error) {
+      if (isMissingColumnOrFunctionError(error)) {
+        liveToggleRpcSupported = false;
+      }
+      return false;
+    }
+
+    liveToggleRpcSupported = true;
+    return true;
+  } catch {
+    return false;
+  }
 }

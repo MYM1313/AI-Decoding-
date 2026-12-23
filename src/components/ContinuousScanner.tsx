@@ -136,6 +136,7 @@ import {
   resolveAlignedCorrectOption,
   type ScannerAlertCategory,
 } from '../utils/companionAlerts';
+import { buildScannerLiveStatusState } from '../utils/scannerLiveStatus';
 
 export type CameraHardwareState =
   | 'starting'
@@ -170,6 +171,8 @@ interface ContinuousScannerProps {
   onScanRegionChange: (region: ScanRegion) => void;
   onDiagnosticsChange?: (patch: Partial<PipelineDiagnostics>) => void;
   onExit: () => void;
+  previewStatusVisible?: boolean;
+  onPreviewStatusVisibleChange?: (visible: boolean) => void;
 }
 
 function createRecordId(): string {
@@ -242,6 +245,8 @@ export function ContinuousScanner({
   onScanRegionChange,
   onDiagnosticsChange,
   onExit,
+  previewStatusVisible,
+  onPreviewStatusVisibleChange,
 }: ContinuousScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
@@ -375,6 +380,9 @@ export function ContinuousScanner({
     typeof navigator !== 'undefined' ? navigator.onLine === false : false
   );
   const [showPreviewStatus, setShowPreviewStatus] = useState<boolean>(() => {
+    if (typeof previewStatusVisible === 'boolean') {
+      return previewStatusVisible;
+    }
     try {
       if (typeof localStorage !== 'undefined') {
         return localStorage.getItem('study_preview_status_overlay_v1') !== 'false';
@@ -384,19 +392,28 @@ export function ContinuousScanner({
     }
     return true;
   });
+
+  useEffect(() => {
+    if (typeof previewStatusVisible === 'boolean') {
+      setShowPreviewStatus(previewStatusVisible);
+    }
+  }, [previewStatusVisible]);
+
+  const showPreviewStatusRef = useRef<boolean>(showPreviewStatus);
+  showPreviewStatusRef.current = showPreviewStatus;
+
   const togglePreviewStatus = useCallback(() => {
-    setShowPreviewStatus((prev) => {
-      const next = !prev;
-      try {
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem('study_preview_status_overlay_v1', next ? 'true' : 'false');
-        }
-      } catch {
-        // Ignore storage errors
+    const next = !showPreviewStatusRef.current;
+    setShowPreviewStatus(next);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('study_preview_status_overlay_v1', next ? 'true' : 'false');
       }
-      return next;
-    });
-  }, []);
+    } catch {
+      // Ignore storage errors
+    }
+    onPreviewStatusVisibleChange?.(next);
+  }, [onPreviewStatusVisibleChange]);
   const [, setOverlayHint] = useState<string>('Auto-scanning · Align question inside box');
 
   const isAnalyzingRef = useRef(false);
@@ -3534,35 +3551,19 @@ export function ContinuousScanner({
       >
         {/* Compact Solving-Status / Answer HUD + Small Toggle */}
         {(() => {
-          const isSolvingNow =
-            isAnalyzing ||
-            pipelineStatus === 'capturing-frame' ||
-            pipelineStatus === 'ocr-scanning' ||
-            pipelineStatus === 'processing-question' ||
-            pipelineStatus === 'preparing-explanation';
-
-          const resolvedCode = latestResult
-            ? resolveAlignedCorrectOption(
-                latestResult.options,
-                latestResult.correctOption,
-                latestResult.answer
-              )
-            : null;
-          const rawAns = latestResult?.answer?.trim() ?? '';
-          const cleanCode = resolvedCode && resolvedCode !== 'N/A' ? resolvedCode : null;
-          const alreadyHasPrefix =
-            cleanCode &&
-            new RegExp(`^${cleanCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[.):\\s]|$)`, 'i').test(
-              rawAns
-            );
-          const conciseAnswer = cleanCode
-            ? alreadyHasPrefix || !rawAns
-              ? rawAns || cleanCode
-              : `${cleanCode}: ${rawAns}`
-            : rawAns;
-          const isUncertainResult = Boolean(
-            latestResult && (latestResult.isIncomplete || latestResult.ambiguity)
-          );
+          const effectivePipelineStatus: ScannerPipelineStatus = isAnalyzing
+            ? pipelineStatus === 'ocr-scanning'
+              ? 'ocr-scanning'
+              : 'processing-question'
+            : pipelineStatus;
+          const liveHud = buildScannerLiveStatusState({
+            pipelineStatus: effectivePipelineStatus,
+            latestResult,
+            isOffline,
+            visible: showPreviewStatus,
+          });
+          const isSolvingNow = liveHud.phase === 'reading' || liveHud.phase === 'solving';
+          const isUncertainResult = Boolean(liveHud.isUncertain);
 
           return (
             <div
@@ -3605,10 +3606,10 @@ export function ContinuousScanner({
                     <>
                       <Loader2 className="w-3 h-3 animate-spin text-[#FACC15] shrink-0" aria-hidden="true" />
                       <span className="truncate text-[#FEF08A] font-semibold">
-                        {pipelineStatus === 'ocr-scanning' ? 'Reading...' : 'Solving...'}
+                        {liveHud.detail}
                       </span>
                     </>
-                  ) : latestResult && conciseAnswer ? (
+                  ) : liveHud.phase === 'answered' && liveHud.conciseAnswer ? (
                     <>
                       <span
                         className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -3618,18 +3619,18 @@ export function ContinuousScanner({
                       />
                       <span className="truncate">
                         {isUncertainResult ? 'Possible: ' : 'Ans: '}
-                        <span className="font-semibold text-white">{conciseAnswer}</span>
+                        <span className="font-semibold text-white">{liveHud.conciseAnswer}</span>
                       </span>
                     </>
-                  ) : isOffline || pipelineStatus === 'offline' ? (
+                  ) : liveHud.phase === 'offline' ? (
                     <>
                       <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" aria-hidden="true" />
-                      <span className="truncate text-white/85">Not solving · Offline</span>
+                      <span className="truncate text-white/85">{liveHud.detail}</span>
                     </>
                   ) : (
                     <>
                       <span className="w-1.5 h-1.5 rounded-full bg-[#4ADE80] shrink-0" aria-hidden="true" />
-                      <span className="truncate text-white/90">Ready · Scanning</span>
+                      <span className="truncate text-white/90">{liveHud.detail}</span>
                     </>
                   )}
                 </div>

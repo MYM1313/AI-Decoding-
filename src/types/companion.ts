@@ -1,4 +1,5 @@
 import type { SolvedQuestionItem } from './study';
+import type { ScannerLivePhase } from '../utils/scannerLiveStatus';
 
 export type CompanionConnectionState =
   | 'initializing'
@@ -53,6 +54,10 @@ export interface StudySessionRecord {
   createdAt: string;
   expiresAt: string;
   revokedAt: string | null;
+  scannerLiveStatus?: ScannerLivePhase;
+  scannerLiveDetail?: string | null;
+  scannerLiveVisible?: boolean;
+  scannerLiveUpdatedAt?: string | null;
 }
 
 export interface PairedDeviceRecord {
@@ -112,6 +117,10 @@ export interface SessionValidationOutcome {
   sessionStatus?: string;
   syncAuthorized?: boolean;
   expiresAt?: string;
+  scannerLiveStatus?: ScannerLivePhase;
+  scannerLiveDetail?: string | null;
+  scannerLiveVisible?: boolean;
+  scannerLiveUpdatedAt?: string | null;
 }
 
 export interface PairingService {

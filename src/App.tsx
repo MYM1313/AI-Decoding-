@@ -61,11 +61,20 @@ import {
   voiceAnswerService,
 } from './services/audio/voiceAnswerService';
 import {
+  buildScannerLiveStatusState,
+  hasScannerLiveStatusChanged,
+  type ScannerLiveStatusState,
+} from './utils/scannerLiveStatus';
+import {
   clearCompanionSyncQueue,
   enqueueStudyContentToAuthorizedSession,
   flushCompanionSyncQueue,
   subscribeCompanionSyncPendingCount,
+  subscribeHostStatusToggleUpdates,
+  subscribeLiveStatusChannel,
   subscribeToHostSessionDevices,
+  syncLiveScannerStatus,
+  syncLiveStatusToggleBidirectional,
   syncStudyContentToAuthorizedSession,
 } from './services/supabase/realtimeCompanionService';
 import {
@@ -217,6 +226,16 @@ export default function App() {
   });
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [scannerCancelEpoch, setScannerCancelEpoch] = useState(0);
+  const [scannerPreviewStatusVisible, setScannerPreviewStatusVisible] = useState<boolean>(() => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        return localStorage.getItem('study_preview_status_overlay_v1') !== 'false';
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return true;
+  });
 
   const historySeqRef = useRef(0);
   const manualAnalysisEpochRef = useRef(0);
@@ -229,6 +248,9 @@ export default function App() {
   const hostSessionLoadSeqRef = useRef(0);
   const activeStudySessionRef = useRef<StudySessionRecord | null>(activeStudySession);
   activeStudySessionRef.current = activeStudySession;
+  const scannerPreviewStatusVisibleRef = useRef<boolean>(scannerPreviewStatusVisible);
+  scannerPreviewStatusVisibleRef.current = scannerPreviewStatusVisible;
+  const lastPublishedLiveStatusRef = useRef<ScannerLiveStatusState | null>(null);
   const hostReconnectAttemptRef = useRef(0);
   const hostReconnectTimerRef = useRef<number | null>(null);
 
@@ -709,6 +731,103 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [activeStudySession?.status, liveSessionSyncEnabled, loadActiveStudySession, pushToast, view]);
+
+  // Real-time bidirectional sync for Scanner preview status toggle (Companion <-> Host)
+  useEffect(() => {
+    if (!isHostViewActive) return;
+    if (!activeStudySession?.id || activeStudySession.status !== 'active') return;
+    if (!liveSessionSyncEnabled) return;
+
+    const sessionId = activeStudySession.id;
+    const applyRemoteToggle = (remoteVisible: boolean) => {
+      if (remoteVisible === scannerPreviewStatusVisibleRef.current) return;
+      scannerPreviewStatusVisibleRef.current = remoteVisible;
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('study_preview_status_overlay_v1', remoteVisible ? 'true' : 'false');
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      setScannerPreviewStatusVisible(remoteVisible);
+    };
+
+    const unsubBroadcast = subscribeLiveStatusChannel(sessionId, {
+      onToggleChange: (visible) => applyRemoteToggle(visible),
+    });
+    const unsubHostToggle = subscribeHostStatusToggleUpdates(sessionId, applyRemoteToggle);
+
+    return () => {
+      unsubHostToggle();
+      unsubBroadcast();
+    };
+  }, [
+    isHostViewActive,
+    activeStudySession?.id,
+    activeStudySession?.status,
+    liveSessionSyncEnabled,
+  ]);
+
+  // Stream live scanner status updates (Scanning / Reading / Solving / Answered) to Companion in real time
+  useEffect(() => {
+    if (!isHostViewActive) return;
+    if (
+      !liveSessionSyncEnabled ||
+      !activeStudySession?.id ||
+      activeStudySession.status !== 'active' ||
+      !activeStudySession.syncAuthorized
+    ) {
+      lastPublishedLiveStatusRef.current = null;
+      return;
+    }
+
+    const nextLiveStatus = buildScannerLiveStatusState({
+      pipelineStatus: view === 'scanner' ? pipelineStatus : 'idle',
+      latestResult: activeResult,
+      isOffline: !isOnline,
+      visible: scannerPreviewStatusVisible,
+    });
+
+    if (!hasScannerLiveStatusChanged(lastPublishedLiveStatusRef.current, nextLiveStatus)) {
+      return;
+    }
+
+    lastPublishedLiveStatusRef.current = nextLiveStatus;
+    void syncLiveScannerStatus(activeStudySession.id, nextLiveStatus);
+  }, [
+    isHostViewActive,
+    liveSessionSyncEnabled,
+    activeStudySession?.id,
+    activeStudySession?.status,
+    activeStudySession?.syncAuthorized,
+    view,
+    pipelineStatus,
+    activeResult,
+    isOnline,
+    scannerPreviewStatusVisible,
+  ]);
+
+  const handlePreviewStatusVisibleChange = useCallback(
+    (nextVisible: boolean) => {
+      scannerPreviewStatusVisibleRef.current = nextVisible;
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('study_preview_status_overlay_v1', nextVisible ? 'true' : 'false');
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      setScannerPreviewStatusVisible(nextVisible);
+      const sess = activeStudySessionRef.current;
+      if (liveSessionSyncEnabled && sess?.id && sess.status === 'active' && sess.syncAuthorized) {
+        void syncLiveStatusToggleBidirectional({
+          sessionId: sess.id,
+          visible: nextVisible,
+        });
+      }
+    },
+    [liveSessionSyncEnabled]
+  );
 
   const handleStartStudySession = async () => {
     hostSessionLoadSeqRef.current += 1;
@@ -1390,6 +1509,8 @@ export default function App() {
               usageStats={usageStats}
               pipelineStatus={pipelineStatus}
               latestResult={activeResult}
+              previewStatusVisible={scannerPreviewStatusVisible}
+              onPreviewStatusVisibleChange={handlePreviewStatusVisibleChange}
               showInitialAudioPlayButton={!initialAudioGateDone}
               onInitialAudioPlayClick={handleInitialAudioPlayClick}
               autoStartCamera

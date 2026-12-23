@@ -38,7 +38,11 @@ import {
   SupabaseSyncError,
   toReceivedStudyContent,
 } from '../../services/supabase/studySyncRepository';
-import { subscribeToAuthorizedStudySession } from '../../services/supabase/realtimeCompanionService';
+import {
+  subscribeLiveStatusChannel,
+  subscribeToAuthorizedStudySession,
+  syncLiveStatusToggleBidirectional,
+} from '../../services/supabase/realtimeCompanionService';
 import {
   compareStudyItemsChronologically,
   shouldAcceptIncomingContent,
@@ -46,9 +50,15 @@ import {
 import { PairingForm } from './PairingForm';
 import { ReceivedContentCard } from './ReceivedContentCard';
 import { ConnectionStatusBadge } from './ConnectionStatusBadge';
+import { LiveScannerStatusBanner } from './LiveScannerStatusBanner';
 import { SupabaseAuthPanel } from './SupabaseAuthPanel';
 import { DevSupabaseConnectionPanel } from './DevSupabaseConnectionPanel';
 import { SolvingTimer } from '../SolvingTimer';
+import {
+  formatConcisePreviewAnswer,
+  shouldApplyIncomingLiveStatus,
+  type ScannerLiveStatusState,
+} from '../../utils/scannerLiveStatus';
 import {
   parseCompanionContentMeta,
   sortOptionsChronologically,
@@ -86,6 +96,7 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
   const [pairingNotice, setPairingNotice] = useState<string | null>(null);
   const [receivedContent, setReceivedContent] = useState<ReceivedStudyContent | null>(null);
   const [lastQuestionContent, setLastQuestionContent] = useState<ReceivedStudyContent | null>(null);
+  const [scannerLiveStatus, setScannerLiveStatus] = useState<ScannerLiveStatusState | null>(null);
   const [syncPausedByHost, setSyncPausedByHost] = useState(false);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [theme, setTheme] = useState<CompanionTheme>(
@@ -159,6 +170,7 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
       setSession(null);
       setReceivedContent(null);
       setLastQuestionContent(null);
+      setScannerLiveStatus(null);
       lastAcceptedContentRef.current = null;
       lastServerCreatedAtRef.current = null;
       setSyncPausedByHost(false);
@@ -170,6 +182,25 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
     },
     [clearScheduledReconnect]
   );
+
+  const applyIncomingLiveStatus = useCallback((incoming: ScannerLiveStatusState) => {
+    setScannerLiveStatus((prev) => {
+      // Preserve current phase & detail if event only toggles visibility ('status_toggle')
+      const normalized: ScannerLiveStatusState =
+        incoming.phase === 'idle' && !incoming.detail && prev
+          ? {
+              ...prev,
+              visible: incoming.visible,
+              updatedAt: incoming.updatedAt,
+            }
+          : {
+              ...incoming,
+              phase: incoming.phase === 'idle' && !incoming.detail && prev ? prev.phase : incoming.phase,
+              detail: incoming.detail || prev?.detail || 'Ready · Scanning',
+            };
+      return shouldApplyIncomingLiveStatus(prev, normalized) ? normalized : prev;
+    });
+  }, []);
 
   const advanceWatermark = useCallback((serverCreatedAt?: string) => {
     if (!serverCreatedAt) return;
@@ -191,12 +222,37 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
       if (incoming.status === 'active') {
         setSyncPausedByHost(false);
       }
-      if (parseCompanionContentMeta(incoming).kind !== 'visibility-alert') {
+      const meta = parseCompanionContentMeta(incoming);
+      if (meta.kind !== 'visibility-alert') {
         setLastQuestionContent(incoming);
+        const { conciseAnswer, isUncertain } = formatConcisePreviewAnswer({
+          id: incoming.id,
+          fingerprint: '',
+          question: incoming.question,
+          options: incoming.options,
+          correctOption: incoming.correctOption ?? 'N/A',
+          answer: incoming.answer ?? '',
+          explanation: incoming.explanation ?? '',
+          confidence: incoming.confidence ?? 0,
+          ambiguity: incoming.ambiguity,
+          isIncomplete: incoming.isIncomplete || meta.kind === 'incomplete-answer',
+          processingDurationMs: 0,
+          timestamp: incoming.timestamp,
+        });
+        if (conciseAnswer) {
+          applyIncomingLiveStatus({
+            phase: 'answered',
+            detail: `${isUncertain ? 'Possible: ' : 'Ans: '}${conciseAnswer}`.slice(0, 140),
+            conciseAnswer,
+            isUncertain,
+            visible: true,
+            updatedAt: incoming.serverCreatedAt || incoming.timestamp || new Date().toISOString(),
+          });
+        }
       }
       setReceivedContent(incoming);
     },
-    [advanceWatermark]
+    [advanceWatermark, applyIncomingLiveStatus]
   );
 
   const runSessionCatchUp = useCallback(
@@ -260,6 +316,20 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
               validation.syncAuthorized === false || validation.sessionStatus === 'paused'
             );
             setInitError(null);
+            if (
+              validation.scannerLiveStatus ||
+              typeof validation.scannerLiveVisible === 'boolean'
+            ) {
+              applyIncomingLiveStatus({
+                phase: validation.scannerLiveStatus ?? 'scanning',
+                detail: validation.scannerLiveDetail || 'Ready · Scanning',
+                visible:
+                  typeof validation.scannerLiveVisible === 'boolean'
+                    ? validation.scannerLiveVisible
+                    : true,
+                updatedAt: validation.scannerLiveUpdatedAt || new Date().toISOString(),
+              });
+            }
             if (validation.expiresAt && validation.expiresAt !== target.expiresAt) {
               const refreshed: PairedDeviceSession = { ...target, expiresAt: validation.expiresAt };
               companionStorage.saveSession(refreshed);
@@ -316,7 +386,7 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
       validationInFlightRef.current = promise;
       return promise;
     },
-    [clearActiveSessionState]
+    [applyIncomingLiveStatus, clearActiveSessionState]
   );
 
   const initializeCompanion = useCallback(async () => {
@@ -397,6 +467,20 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
         setSyncPausedByHost(
           validation.syncAuthorized === false || validation.sessionStatus === 'paused'
         );
+        if (
+          validation.scannerLiveStatus ||
+          typeof validation.scannerLiveVisible === 'boolean'
+        ) {
+          applyIncomingLiveStatus({
+            phase: validation.scannerLiveStatus ?? 'scanning',
+            detail: validation.scannerLiveDetail || 'Ready · Scanning',
+            visible:
+              typeof validation.scannerLiveVisible === 'boolean'
+                ? validation.scannerLiveVisible
+                : true,
+            updatedAt: validation.scannerLiveUpdatedAt || new Date().toISOString(),
+          });
+        }
         setConnectionState('pairing');
       } else if (validation.reason === 'auth_required' || validation.reason === 'unauthenticated') {
         setSession(stored);
@@ -586,6 +670,10 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
           if (!active) return;
           applyReceivedContent(content);
         },
+        onLiveStatusChange: (live) => {
+          if (!active) return;
+          applyIncomingLiveStatus(live);
+        },
         onSubscribed: () => {
           if (!active) return;
           // Catch up any items inserted during channel handshake or brief reconnect gap
@@ -629,16 +717,34 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
       }
     );
 
+    const unsubscribeBroadcast = subscribeLiveStatusChannel(activeSession.sessionId, {
+      onScannerStatus: (live) => {
+        if (!active) return;
+        applyIncomingLiveStatus(live);
+      },
+      onToggleChange: (visible, updatedAt) => {
+        if (!active) return;
+        applyIncomingLiveStatus({
+          phase: 'idle',
+          detail: '',
+          visible,
+          updatedAt,
+        });
+      },
+    });
+
     return () => {
       active = false;
       window.clearInterval(heartbeatTimer);
       clearScheduledReconnect();
+      unsubscribeBroadcast();
       unsubscribe();
     };
   }, [
     session?.sessionId,
     session?.deviceId,
     reconnectNonce,
+    applyIncomingLiveStatus,
     applyReceivedContent,
     clearActiveSessionState,
     clearScheduledReconnect,
@@ -693,6 +799,29 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
         .catch(() => undefined);
     }
   };
+
+  const handleToggleLiveStatus = useCallback(
+    (nextVisible: boolean) => {
+      const updatedAt = new Date().toISOString();
+      setScannerLiveStatus((prev) => ({
+        phase: prev?.phase ?? 'scanning',
+        detail: prev?.detail || 'Ready · Scanning',
+        visible: nextVisible,
+        conciseAnswer: prev?.conciseAnswer,
+        isUncertain: prev?.isUncertain,
+        updatedAt,
+      }));
+      if (session?.sessionId) {
+        void syncLiveStatusToggleBidirectional({
+          sessionId: session.sessionId,
+          visible: nextVisible,
+          deviceId: session.deviceId,
+          deviceCredential: session.deviceCredential,
+        });
+      }
+    },
+    [session?.deviceCredential, session?.deviceId, session?.sessionId]
+  );
 
   const scaleSpec = FONT_SCALE_SPECS[fontScale];
   const scaleIndex = FONT_SCALE_ORDER.indexOf(fontScale);
@@ -871,6 +1000,12 @@ export function CompanionPage({ onReturnHome }: CompanionPageProps) {
                 </p>
               </div>
             </section>
+
+            <LiveScannerStatusBanner
+              liveStatus={scannerLiveStatus}
+              connectionState={connectionState}
+              onToggleVisible={handleToggleLiveStatus}
+            />
 
             {(() => {
               const meta = receivedContent ? parseCompanionContentMeta(receivedContent) : null;
