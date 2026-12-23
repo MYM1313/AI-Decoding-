@@ -275,3 +275,56 @@ test('canAttemptQuestionBudget enforces 1 to max 3 requests per single question'
   // Moving to next question gets fresh 1..3 budget immediately
   assert.equal(canAttemptQuestionBudget(counts, 'q2'), true);
 });
+
+test('shouldSkipAutoPickDuplicate allows stationary localized text swaps and question number increments without stalling', () => {
+  const w = 96;
+  const h = 72;
+  const makeStaticScreen = (textRowY: number) => {
+    const px = new Uint8Array(w * h).fill(248);
+    for (let dx = 18; dx < 62; dx++) {
+      px[textRowY * w + dx] = 35;
+      px[(textRowY + 1) * w + dx] = 45;
+    }
+    return buildSignatureFromGrayscale(px, w, h);
+  };
+
+  const q1Sig = makeStaticScreen(24);
+  const q2Sig = makeStaticScreen(34);
+
+  // Even if math/watermarked OCR on Q2 could not parse a full valid MCQ,
+  // stationary text delta lets Q2 proceed automatically (>900ms after Q1).
+  const allowStationaryQ2 = shouldSkipAutoPickDuplicate({
+    triggerSource: 'auto-pick',
+    parsed: null,
+    captureSignature: q2Sig,
+    lastAnsweredSignature: q1Sig,
+    lastSolvedAtMs: 10_000,
+    nowMs: 11_500,
+    changeSensitivity: 0.05,
+  });
+  assert.equal(allowStationaryQ2.skip, false);
+
+  // Explicit question number change bypasses visual-delta holds even with partial OCR
+  const allowNumberedNext = shouldSkipAutoPickDuplicate({
+    triggerSource: 'auto-pick',
+    parsed: {
+      rawText: 'Question 5\nSolve for x',
+      normalizedText: 'question 5 solve for x',
+      question: 'Solve for x',
+      options: [],
+      confidence: 0.65,
+      isValidPracticeQuestion: false,
+      isUncertain: false,
+      isIncomplete: true,
+      uncertaintyReasons: [],
+      fingerprint: 'fp-q5-partial',
+    },
+    captureSignature: q1Sig,
+    lastAnsweredSignature: q1Sig,
+    lastAnsweredRawOcr: 'Question 4\nSimplify 2x',
+    lastSolvedAtMs: 10_000,
+    nowMs: 10_500,
+  });
+  assert.equal(allowNumberedNext.skip, false);
+});
+

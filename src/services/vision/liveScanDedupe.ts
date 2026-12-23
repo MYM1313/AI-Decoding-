@@ -1,5 +1,9 @@
 import type { ParsedMcqQuestion } from '../../types/study';
-import { computeSceneDelta, type FrameThumbSignature } from './sceneChangeDetector';
+import {
+  computeSceneDelta,
+  computeStationaryTextDelta,
+  type FrameThumbSignature,
+} from './sceneChangeDetector';
 
 export interface CompletedQuestionSnapshot {
   fingerprint: string;
@@ -357,9 +361,9 @@ export function shouldSkipAutoPickDuplicate(
   }
 
   const candidateText = input.parsed
-    ? [input.parsed.question, ...(input.parsed.options ?? []), input.parsed.rawText]
+    ? [input.parsed.rawText, input.parsed.question, ...(input.parsed.options ?? [])]
         .filter(Boolean)
-        .join(' ')
+        .join('\n')
     : '';
 
   const lastAnsweredCombined = [
@@ -367,7 +371,7 @@ export function shouldSkipAutoPickDuplicate(
     ...(input.lastAnsweredOptions ?? []),
   ]
     .filter(Boolean)
-    .join(' ');
+    .join('\n');
 
   if (candidateText) {
     const overlapFloor = input.parsed?.isValidPracticeQuestion ? 0.78 : 0.58;
@@ -403,14 +407,32 @@ export function shouldSkipAutoPickDuplicate(
     }
   }
 
-  if ((!input.parsed || !input.parsed.isValidPracticeQuestion) && input.captureSignature) {
-    const sensitivity = Math.max(0.03, input.changeSensitivity ?? 0.06);
-    const minDistinctVisualDelta = Math.max(0.075, sensitivity * 1.35);
+  const qNumCandidate =
+    extractExplicitQuestionNumber(input.parsed?.rawText ?? '') ??
+    extractExplicitQuestionNumber(candidateText);
+  const qNumAnswered =
+    extractExplicitQuestionNumber(input.lastAnsweredRawOcr ?? '') ??
+    extractExplicitQuestionNumber(lastAnsweredCombined);
+  const qNumExplicitlyChanged =
+    qNumCandidate !== null && qNumAnswered !== null && qNumCandidate !== qNumAnswered;
+
+  if (
+    (!input.parsed || !input.parsed.isValidPracticeQuestion) &&
+    input.captureSignature &&
+    !qNumExplicitlyChanged
+  ) {
+    const sensitivity = Math.max(0.035, input.changeSensitivity ?? 0.05);
+    const minDistinctVisualDelta = Math.max(0.042, sensitivity * 0.95);
+    const minStationaryTextDelta = 0.16;
     const nowMs = input.nowMs ?? Date.now();
 
     if (input.lastAnsweredSignature) {
       const delta = computeSceneDelta(input.lastAnsweredSignature, input.captureSignature);
-      if (delta < minDistinctVisualDelta) {
+      const statDelta = computeStationaryTextDelta(
+        input.lastAnsweredSignature,
+        input.captureSignature
+      );
+      if (delta < minDistinctVisualDelta && statDelta < minStationaryTextDelta) {
         return {
           skip: true,
           reason: 'visual-delta-too-small',
@@ -422,7 +444,7 @@ export function shouldSkipAutoPickDuplicate(
         typeof input.lastSolvedAtMs === 'number' && input.lastSolvedAtMs > 0
           ? nowMs - input.lastSolvedAtMs
           : Number.POSITIVE_INFINITY;
-      if (elapsedSinceSolve < 2_200 && delta < 0.12) {
+      if (elapsedSinceSolve < 900 && delta < 0.08 && statDelta < minStationaryTextDelta) {
         return {
           skip: true,
           reason: 'post-solve-visual-hold',
@@ -433,7 +455,11 @@ export function shouldSkipAutoPickDuplicate(
 
     if (input.lastAttemptedSignature) {
       const attemptDelta = computeSceneDelta(input.lastAttemptedSignature, input.captureSignature);
-      if (attemptDelta < minDistinctVisualDelta) {
+      const attemptStatDelta = computeStationaryTextDelta(
+        input.lastAttemptedSignature,
+        input.captureSignature
+      );
+      if (attemptDelta < minDistinctVisualDelta && attemptStatDelta < minStationaryTextDelta) {
         return {
           skip: true,
           reason: 'attempt-visual-delta-too-small',
@@ -445,7 +471,7 @@ export function shouldSkipAutoPickDuplicate(
         typeof input.lastAttemptedAtMs === 'number' && input.lastAttemptedAtMs > 0
           ? nowMs - input.lastAttemptedAtMs
           : Number.POSITIVE_INFINITY;
-      if (elapsedSinceAttempt < 2_200 && attemptDelta < 0.12) {
+      if (elapsedSinceAttempt < 900 && attemptDelta < 0.08 && attemptStatDelta < minStationaryTextDelta) {
         return {
           skip: true,
           reason: 'post-attempt-visual-hold',

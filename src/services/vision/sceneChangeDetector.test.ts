@@ -321,6 +321,38 @@ test('shouldProbeStationaryChange gates periodic local OCR checks cleanly on loc
     true
   );
 
+  // Untouched static frame waits longer sanity interval (4000ms) instead of hammering every 1.5s
+  assert.equal(
+    shouldProbeStationaryChange({
+      detectorState: 'locked',
+      isAnalyzing: false,
+      isCaptureBusy: false,
+      isBlank: false,
+      isBlurry: false,
+      sceneDelta: 0.005,
+      stationaryDelta: 0.01,
+      nowMs: 10_000,
+      lastProbeAtMs: 8_200,
+      lastSolvedAtMs: 5_000,
+    }),
+    false
+  );
+  assert.equal(
+    shouldProbeStationaryChange({
+      detectorState: 'locked',
+      isAnalyzing: false,
+      isCaptureBusy: false,
+      isBlank: false,
+      isBlurry: false,
+      sceneDelta: 0.005,
+      stationaryDelta: 0.09,
+      nowMs: 10_000,
+      lastProbeAtMs: 9_100,
+      lastSolvedAtMs: 5_000,
+    }),
+    true
+  );
+
   // Respects analyzing/blurry/recent-solve guards
   assert.equal(
     shouldProbeStationaryChange({
@@ -349,4 +381,64 @@ test('shouldProbeStationaryChange gates periodic local OCR checks cleanly on loc
     false
   );
 });
+
+test('SceneChangeDetector catches subtle stationary screen question swap when shift-tolerant sceneDelta is low without hand waving', async () => {
+  const { computeStationaryTextDelta } = await import('./sceneChangeDetector');
+  const w = 96;
+  const h = 72;
+
+  const makeExamCard = (variant: 'q1' | 'q2') => {
+    const arr = new Uint8Array(w * h).fill(248);
+    // Heavy static surrounding exam interface + watermark grid (same in both Q1 and Q2)
+    for (let y = 0; y < 14; y++) {
+      for (let x = 0; x < w; x++) arr[y * w + x] = 210;
+    }
+    for (let y = 58; y < h; y++) {
+      for (let x = 0; x < w; x++) arr[y * w + x] = 220;
+    }
+    for (let y = 16; y < 56; y += 8) {
+      for (let x = 12; x < 84; x += 12) arr[y * w + x] = 205;
+    }
+    // Very small localized question line changing cleanly in-place
+    if (variant === 'q1') {
+      for (let dx = 20; dx < 46; dx++) {
+        arr[28 * w + dx] = dx % 2 === 0 ? 35 : 110;
+        arr[29 * w + dx] = 45;
+      }
+    } else {
+      for (let dx = 36; dx < 72; dx++) {
+        arr[31 * w + dx] = dx % 2 === 0 ? 35 : 110;
+        arr[32 * w + dx] = 45;
+      }
+    }
+    return buildSignatureFromGrayscale(arr, w, h);
+  };
+
+  const q1 = makeExamCard('q1');
+  const q1Noise = buildSignatureFromGrayscale(makeJittered(q1.pixels, 3), w, h);
+  const q2 = makeExamCard('q2');
+
+  // Same frame with luminance jitter stays near 0
+  assert.ok(computeStationaryTextDelta(q1, q1Noise) < 0.05);
+  // Subtle in-place swap may have low shift-tolerant delta, but strong stationary text delta
+  assert.ok(computeStationaryTextDelta(q1, q2) >= 0.2);
+
+  const detector = new SceneChangeDetector({
+    changeThreshold: 0.055,
+    requiredStableSamples: 2,
+  });
+  detector.markCaptured(q1);
+
+  // Sitting on Q1 stays locked cleanly
+  assert.equal(detector.evaluateFrame(q1Noise, false).action, 'hold');
+  assert.equal(detector.evaluateFrame(q1, false).action, 'hold');
+
+  // Swap directly to Q2 without any hand wave -> triggers auto-pick automatically in 3 steady ticks
+  detector.evaluateFrame(q2, false);
+  detector.evaluateFrame(q2, false);
+  const picked = detector.evaluateFrame(q2, false);
+  assert.equal(picked.action, 'auto-pick');
+  assert.equal(picked.reason, 'question-changed');
+});
+
 

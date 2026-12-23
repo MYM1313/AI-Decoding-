@@ -245,6 +245,70 @@ export function computeSceneDelta(a: FrameThumbSignature, b: FrameThumbSignature
 }
 
 /**
+ * Exact-coordinate (zero shift tolerance) localized 4x4 block delta using
+ * contrast- and exposure-normalized z-scores. Used exclusively once the camera
+ * feed is verified stationary for consecutive frames so small on-screen text swaps
+ * trigger without requiring hand waves, while brightness/focus breathing stays near zero.
+ */
+export function computeStationaryTextDelta(
+  a: FrameThumbSignature,
+  b: FrameThumbSignature
+): number {
+  const w = a.width && b.width && a.width === b.width ? a.width : 0;
+  const h = a.height && b.height && a.height === b.height ? a.height : 0;
+  const len = Math.min(a.pixels.length, b.pixels.length);
+
+  if (w >= 24 && h >= 24 && w * h <= len) {
+    const stdA = Math.max(12, a.stdDev);
+    const stdB = Math.max(12, b.stdDev);
+    const blockSize = 4;
+    const cols = Math.floor(w / blockSize);
+    const rows = Math.floor(h / blockSize);
+    const blockScores: number[] = [];
+
+    for (let by = 0; by < rows; by++) {
+      for (let bx = 0; bx < cols; bx++) {
+        let changed = 0;
+        let tested = 0;
+
+        for (let dy = 0; dy < blockSize; dy++) {
+          const y = by * blockSize + dy;
+          const rowOffset = y * w;
+          for (let dx = 0; dx < blockSize; dx++) {
+            const x = bx * blockSize + dx;
+            const idx = rowOffset + x;
+            const rawZeroDiff = Math.abs((a.pixels[idx] - a.mean) - (b.pixels[idx] - b.mean));
+            if (rawZeroDiff > 10) {
+              const zA = (a.pixels[idx] - a.mean) / stdA;
+              const zB = (b.pixels[idx] - b.mean) / stdB;
+              if (Math.abs(zA - zB) > 0.65) {
+                changed++;
+              }
+            }
+            tested++;
+          }
+        }
+
+        if (tested > 0) {
+          blockScores.push(changed / tested);
+        }
+      }
+    }
+
+    if (blockScores.length === 0) return 0;
+    blockScores.sort((x, y) => y - x);
+    const topCount = Math.max(6, Math.min(20, Math.ceil(blockScores.length * 0.04)));
+    let topSum = 0;
+    for (let i = 0; i < topCount; i++) {
+      topSum += blockScores[i];
+    }
+    return Math.min(1, topSum / topCount);
+  }
+
+  return 0;
+}
+
+/**
  * Pure state machine for hands-free continuous camera scanning:
  * 1. Waits for initial frame stability, then auto-picks once.
  * 2. Stays locked on the same question (ignoring hand micro-jitter).
@@ -257,6 +321,8 @@ export class SceneChangeDetector {
   private previousSignature: FrameThumbSignature | null = null;
   private stableSamples = 0;
   private changingSamples = 0;
+  private stationarySteadySamples = 0;
+  private stationaryChangedSamples = 0;
   private changeThreshold: number;
   private readonly motionThreshold: number;
   private readonly requiredStableSamples: number;
@@ -283,6 +349,8 @@ export class SceneChangeDetector {
     this.previousSignature = null;
     this.stableSamples = 0;
     this.changingSamples = 0;
+    this.stationarySteadySamples = 0;
+    this.stationaryChangedSamples = 0;
   }
 
   markCaptured(signature: FrameThumbSignature): void {
@@ -291,6 +359,8 @@ export class SceneChangeDetector {
     this.state = 'locked';
     this.stableSamples = 0;
     this.changingSamples = 0;
+    this.stationarySteadySamples = 0;
+    this.stationaryChangedSamples = 0;
   }
 
   evaluateFrame(
@@ -327,6 +397,16 @@ export class SceneChangeDetector {
     const sceneDelta = this.capturedSignature
       ? computeSceneDelta(this.capturedSignature, current)
       : 1;
+    const stationaryDelta = this.capturedSignature
+      ? computeStationaryTextDelta(this.capturedSignature, current)
+      : 0;
+
+    if (motionDelta < 0.015) {
+      this.stationarySteadySamples += 1;
+    } else {
+      this.stationarySteadySamples = 0;
+      this.stationaryChangedSamples = 0;
+    }
 
     this.previousSignature = current;
 
@@ -361,7 +441,26 @@ export class SceneChangeDetector {
       };
     }
 
+    const stationaryChangeConfirmed =
+      this.stationarySteadySamples >= 2 && stationaryDelta >= 0.16 && motionDelta < 0.015;
+
     if (this.state === 'locked') {
+      if (stationaryChangeConfirmed) {
+        this.stationaryChangedSamples += 1;
+        if (this.stationaryChangedSamples >= 2) {
+          this.markCaptured(current);
+          return {
+            action: 'auto-pick',
+            state: this.state,
+            reason: 'question-changed',
+            sceneDelta: Math.max(sceneDelta, stationaryDelta * 0.45),
+            motionDelta,
+          };
+        }
+      } else {
+        this.stationaryChangedSamples = 0;
+      }
+
       if (sceneDelta >= this.changeThreshold) {
         this.state = 'changing';
         this.stableSamples = 0;
@@ -393,7 +492,8 @@ export class SceneChangeDetector {
     }
 
     const settledByTimeout =
-      this.changingSamples >= this.maxChangingSamples && sceneDelta >= this.changeThreshold;
+      this.changingSamples >= this.maxChangingSamples &&
+      (sceneDelta >= this.changeThreshold || stationaryChangeConfirmed);
 
     if (this.stableSamples < this.requiredStableSamples && !settledByTimeout) {
       return {
@@ -406,13 +506,13 @@ export class SceneChangeDetector {
     }
 
     // Motion has settled — confirm the scene actually changed from the previous question
-    if (sceneDelta >= this.changeThreshold * 0.85) {
+    if (sceneDelta >= this.changeThreshold * 0.85 || stationaryChangeConfirmed) {
       this.markCaptured(current);
       return {
         action: 'auto-pick',
         state: this.state,
         reason: 'question-changed',
-        sceneDelta,
+        sceneDelta: Math.max(sceneDelta, stationaryChangeConfirmed ? stationaryDelta * 0.45 : 0),
         motionDelta,
       };
     }
@@ -421,6 +521,7 @@ export class SceneChangeDetector {
     this.state = 'locked';
     this.stableSamples = 0;
     this.changingSamples = 0;
+    this.stationaryChangedSamples = 0;
     return {
       action: 'hold',
       state: this.state,
@@ -461,14 +562,15 @@ export interface StationaryProbeInput {
   isBlank: boolean;
   isBlurry: boolean;
   sceneDelta: number;
+  stationaryDelta?: number;
   nowMs: number;
   lastProbeAtMs: number;
   lastSolvedAtMs?: number;
 }
 
 /**
- * Decides whether a locked stationary camera view should run a local-only OCR text check
- * to catch subtle on-screen next-question swaps where overall pixel delta stays below changeThreshold.
+ * Decides whether a locked stationary camera view should run a silent local OCR check
+ * to catch subtle on-screen next-question swaps while avoiding unnecessary scans on static solved frames.
  */
 export function shouldProbeStationaryChange(input: StationaryProbeInput): boolean {
   if (
@@ -487,7 +589,11 @@ export function shouldProbeStationaryChange(input: StationaryProbeInput): boolea
   if (sinceSolve < 1_000) {
     return false;
   }
-  const intervalMs = input.sceneDelta >= 0.015 ? 850 : 1_500;
+  const statDelta = input.stationaryDelta ?? 0;
+  // When both shift-tolerant delta and stationary pixel delta indicate an untouched frame,
+  // throttle background checks to an infrequent sanity interval instead of re-probing every 1.5s.
+  const hasVisibleShiftHint = input.sceneDelta >= 0.015 || statDelta >= 0.055;
+  const intervalMs = hasVisibleShiftHint ? 800 : 4_000;
   return input.nowMs - input.lastProbeAtMs >= intervalMs;
 }
 

@@ -47,6 +47,7 @@ import { LocalVisionPipeline } from '../services/vision/localVisionPipeline';
 import { voiceAnswerService } from '../services/audio/voiceAnswerService';
 import {
   computeSceneDelta,
+  computeStationaryTextDelta,
   SceneChangeDetector,
   shouldAutoTriggerScan,
   shouldProbeStationaryChange,
@@ -58,6 +59,7 @@ import {
   computeAutoPickBackoffMs,
   decideTransientAutoRetry,
   extractExplicitQuestionNumber,
+  isSimilarPartialOcrText,
   MAX_REQUESTS_PER_SINGLE_QUESTION,
   recordQuestionBudgetAttempt,
   shouldSkipAutoPickDuplicate,
@@ -295,6 +297,7 @@ export function ContinuousScanner({
   const failedRetryRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
   const questionAttemptCountsRef = useRef<Map<string, number>>(new Map());
   const lastStationaryProbeAtRef = useRef<number>(0);
+  const lastBaselineRawOcrProbeRef = useRef<string>('');
   const lastAiAttemptAtRef = useRef<number>(0);
   const autoAttemptTimestampsRef = useRef<number[]>([]);
   const lastUnreadableAtRef = useRef<number>(0);
@@ -639,6 +642,9 @@ export function ContinuousScanner({
         if (rawOcrText && rawOcrText.trim()) {
           lastAnsweredRawOcrRef.current = rawOcrText.trim();
           lastAttemptedRawOcrRef.current = rawOcrText.trim();
+          lastBaselineRawOcrProbeRef.current = rawOcrText.trim();
+        } else {
+          lastBaselineRawOcrProbeRef.current = '';
         }
         if (fp) {
           lastAttemptedOcrFingerprintRef.current = fp;
@@ -1212,17 +1218,18 @@ export function ContinuousScanner({
           liveDedupeDecision.reason === 'post-attempt-visual-hold' ||
           ((liveDedupeDecision.reason === 'visual-delta-too-small' ||
             liveDedupeDecision.reason === 'attempt-visual-delta-too-small') &&
-            (liveDedupeDecision.sceneDelta ?? 0) >= 0.035);
+            (liveDedupeDecision.sceneDelta ?? 0) >= 0.03);
         if (isTransientVisualHold) {
-          autoPickHoldUntilRef.current = Date.now() + 1800;
+          autoPickHoldUntilRef.current = Date.now() + 800;
           detectorRef.current.reset();
           onStatusChange('watching-scene', 'Settling frame before reading next question...');
           setOverlayHint('Settling frame...');
         } else {
+          const isOcrDuplicate =
+            liveDedupeDecision.reason === 'partial-ocr-match' ||
+            liveDedupeDecision.reason === 'completed-partial-match';
           refreshSceneLock({
-            lockAsAnswered:
-              liveDedupeDecision.reason === 'partial-ocr-match' ||
-              liveDedupeDecision.reason === 'completed-partial-match',
+            lockAsAnswered: isOcrDuplicate,
           });
           onStatusChange('locked-waiting-next', 'Already checked — move to next question');
           setOverlayHint('Answered · Move to next question');
@@ -1424,7 +1431,7 @@ export function ContinuousScanner({
         const nextUsage: UsageStats = {
           ...usageRef.current,
           sessionRequests: usageRef.current.sessionRequests + 1,
-          lastRequestTimestamp: Date.now(),
+          lastRequestTimestamp: attemptStartedAt,
         };
         onUsageUpdate(nextUsage);
 
@@ -1477,17 +1484,13 @@ export function ContinuousScanner({
           apiRes.fingerprint ||
           computeContentFingerprint(apiRes.data.question, apiRes.data.options);
 
-        // Preserve honest OCR uncertainty/missing-text metadata alongside AI result
-        const combinedAmbiguity = [
-          apiRes.data.ambiguity,
-          ...(parsed?.uncertaintyReasons ?? []),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .trim();
-
         const solvedFromImage =
           usedMode === 'vision-crop' &&
+          !apiRes.data.isIncomplete &&
+          !apiRes.data.verification?.abstained &&
+          Boolean((apiRes.data.answer ?? '').trim()) &&
+          !/^(?:no question detected|unable to determine)/i.test((apiRes.data.answer ?? '').trim());
+        const clearAiAnswer =
           !apiRes.data.isIncomplete &&
           !apiRes.data.verification?.abstained &&
           Boolean((apiRes.data.answer ?? '').trim()) &&
@@ -1496,9 +1499,20 @@ export function ContinuousScanner({
           ? false
           : apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete);
 
+        const apiAmbiguity = (apiRes.data.ambiguity ?? '').trim();
+        // When AI clearly solved the cropped question without reporting ambiguity, do not let
+        // stale local OCR warnings (e.g. slight frame blur) relabel the confident answer as "Possible".
+        const combinedAmbiguity =
+          solvedFromImage || (clearAiAnswer && !parsed?.isIncomplete)
+            ? apiAmbiguity
+            : [apiAmbiguity, ...(parsed?.uncertaintyReasons ?? [])]
+                .filter(Boolean)
+                .join(' ')
+                .trim();
+
         const isUncertain =
           resolvedIsIncomplete ||
-          Boolean(apiRes.data.ambiguity);
+          Boolean(apiAmbiguity);
 
         onParsedQuestionChange({
           rawText:
@@ -1806,7 +1820,12 @@ export function ContinuousScanner({
     async (
       video: HTMLVideoElement,
       triggerSource: 'auto-pick' | 'manual',
-      initialSignature?: FrameThumbSignature | null
+      initialSignature?: FrameThumbSignature | null,
+      options?: {
+        silentUntilConfirmed?: boolean;
+        preParsedOcr?: ParsedMcqQuestion | null;
+        preOcrDurationMs?: number;
+      }
     ) => {
       if (!isVideoElementReady(video) || isAnalyzingRef.current || isCaptureBusyRef.current) return;
       isCaptureBusyRef.current = true;
@@ -1814,6 +1833,7 @@ export function ContinuousScanner({
 
       const currentSettings = settingsRef.current;
       const mode = currentSettings.analysisMode ?? 'smart-hybrid';
+      const silentUntilConfirmed = Boolean(options?.silentUntilConfirmed) && triggerSource === 'auto-pick';
 
       // Snapshot the frame signature synchronously alongside captureJpegForVision so async
       // OCR/AI latency never locks a newer question that enters the frame mid-request.
@@ -1867,22 +1887,29 @@ export function ContinuousScanner({
         visionCapture.hasWatermark &&
         !visionCapture.watermarkRemoved;
 
-      let parsed: ParsedMcqQuestion | null = null;
-      let ocrDurationMs: number | undefined;
+      let parsed: ParsedMcqQuestion | null = options?.preParsedOcr ?? null;
+      let ocrDurationMs: number | undefined = options?.preOcrDurationMs;
 
-      if (mode !== 'vision-fallback' && !skipOcrBecauseUnreadable && !skipOcrBecauseWatermarked) {
+      if (
+        !parsed &&
+        mode !== 'vision-fallback' &&
+        !skipOcrBecauseUnreadable &&
+        !skipOcrBecauseWatermarked
+      ) {
         try {
-          onStatusChange(
-            'ocr-scanning',
-            visionCapture.watermarkRemoved
-              ? 'Reading cleaned question text locally...'
-              : 'Running local OCR on scan region...'
-          );
-          setOverlayHint(
-            visionCapture.watermarkRemoved
-              ? 'Reading cleaned text...'
-              : 'Reading text locally...'
-          );
+          if (!silentUntilConfirmed) {
+            onStatusChange(
+              'ocr-scanning',
+              visionCapture.watermarkRemoved
+                ? 'Reading cleaned question text locally...'
+                : 'Running local OCR on scan region...'
+            );
+            setOverlayHint(
+              visionCapture.watermarkRemoved
+                ? 'Reading cleaned text...'
+                : 'Reading text locally...'
+            );
+          }
           await yieldToNextPaint();
           if (!mountedRef.current || !isVideoElementReady(video)) return;
 
@@ -2820,29 +2847,43 @@ export function ContinuousScanner({
             liveImageQualityRef.current = quality.qualityScore;
             setLiveImageQuality(quality.qualityScore);
 
-            const inCooldownOrHold =
+            let inCooldownOrHold =
               nowMs < apiBackoffUntilRef.current || nowMs < autoPickHoldUntilRef.current;
 
             if (inCooldownOrHold) {
-              // Wait cleanly until backoff/hold expires without letting SceneChangeDetector
-              // consume and lock the 'auto-pick' trigger on a stationary question.
+              // If a new question enters view while holding on an older question, leave the hold immediately.
               if (nowMs >= apiBackoffUntilRef.current && autoPickHoldUntilRef.current > nowMs) {
-                const prevQualitySig = lastAnsweredSignatureRef.current;
+                const prevQualitySig =
+                  lastAnsweredSignatureRef.current ?? lastAttemptedSignatureRef.current;
                 if (prevQualitySig) {
                   const delta = computeSceneDelta(prevQualitySig, signature);
-                  const currentSens = Math.max(0.038, Math.min(0.055, settingsRef.current.changeSensitivity ?? 0.05));
-                  if (delta >= Math.max(0.08, currentSens * 1.6)) {
+                  const statDelta = computeStationaryTextDelta(prevQualitySig, signature);
+                  const currentSens = Math.max(
+                    0.038,
+                    Math.min(0.055, settingsRef.current.changeSensitivity ?? 0.05)
+                  );
+                  if (delta >= currentSens || statDelta >= 0.16) {
                     autoPickHoldUntilRef.current = 0;
+                    lastUnreadableAtRef.current = 0;
+                    currentParsedQuestionRef.current = null;
+                    failedRetryRef.current = { key: '', count: 0 };
+                    inCooldownOrHold = false;
                   }
                 }
               }
-            } else {
+            }
+
+            if (!inCooldownOrHold) {
               const evalResult = detectorRef.current.evaluateFrame(signature, isAnalyzingRef.current);
               const currentSens = Math.max(0.038, Math.min(0.055, settingsRef.current.changeSensitivity ?? 0.05));
+              const stationaryDelta = lastAnsweredSignatureRef.current
+                ? computeStationaryTextDelta(lastAnsweredSignatureRef.current, signature)
+                : 0;
               const sceneChanged =
                 evalResult.state === 'changing' ||
                 evalResult.action === 'auto-pick' ||
-                evalResult.sceneDelta >= currentSens;
+                evalResult.sceneDelta >= currentSens ||
+                stationaryDelta >= 0.16;
 
               if (sceneChanged) {
                 currentParsedQuestionRef.current = null;
@@ -2907,20 +2948,22 @@ export function ContinuousScanner({
                   triggerSource: 'auto-pick',
                   nowMs,
                   apiBackoffUntilMs: apiBackoffUntilRef.current,
-                  lastAttemptAtMs: Math.max(
-                    lastAiAttemptAtRef.current,
-                    usageRef.current.lastRequestTimestamp
-                  ),
+                  lastAttemptAtMs: lastAiAttemptAtRef.current,
                   cooldownMs: settingsRef.current.cooldownMs,
                   recentAutoTimestamps: autoAttemptTimestampsRef.current,
                   maxAutoPerMinute: 15,
                 });
                 autoAttemptTimestampsRef.current = tickGuard.prunedTimestamps;
                 if (tickGuard.allowed) {
-                  await runLiveFrameCapturePipeline(video, 'auto-pick', signature);
+                  const verifySilently =
+                    evalResult.reason !== 'initial-frame-ready' &&
+                    evalResult.sceneDelta < currentSens * 1.2 &&
+                    Boolean(lastAnsweredQuestionRef.current);
+                  await runLiveFrameCapturePipeline(video, 'auto-pick', signature, {
+                    silentUntilConfirmed: verifySilently,
+                  });
                 } else {
-                  // Do NOT discard this stationary auto-pick when cooldown/RPM cap only needs
-                  // a moment longer — reset so the next eligible tick scans it automatically.
+                  // Wait briefly for cooldown without discarding this pending stationary question.
                   detectorRef.current.reset();
                 }
               } else if (
@@ -2932,6 +2975,7 @@ export function ContinuousScanner({
                   isBlank: signature.isBlank,
                   isBlurry: blurry,
                   sceneDelta: evalResult.sceneDelta,
+                  stationaryDelta,
                   nowMs,
                   lastProbeAtMs: lastStationaryProbeAtRef.current,
                   lastSolvedAtMs: lastSolvedAtMsRef.current,
@@ -2949,64 +2993,79 @@ export function ContinuousScanner({
                   });
                   if (!cancelled && mountedRef.current && probeOcr?.parsed) {
                     const p = probeOcr.parsed;
-                    const qNumNew = extractExplicitQuestionNumber(probeOcr.rawText);
-                    const qNumPrev = extractExplicitQuestionNumber(
-                      lastAnsweredRawOcrRef.current || lastAnsweredQuestionRef.current
-                    );
+                    const rawNew = probeOcr.rawText?.trim() ?? '';
+                    const baselineRaw =
+                      lastBaselineRawOcrProbeRef.current ||
+                      lastAnsweredRawOcrRef.current ||
+                      lastAnsweredQuestionRef.current;
+
+                    const matchesSameBaseline =
+                      Boolean(rawNew && baselineRaw) &&
+                      isSimilarPartialOcrText(rawNew, baselineRaw, 0.65);
+
+                    const qNumNew = extractExplicitQuestionNumber(rawNew);
+                    const qNumPrev = extractExplicitQuestionNumber(baselineRaw);
                     const qNumChanged =
                       qNumNew !== null && qNumPrev !== null && qNumNew !== qNumPrev;
+
+                    const hasSubstantialNewText =
+                      rawNew.length >= 18 && rawNew.split(/\s+/).length >= 4;
+
                     const isDistinctFromAnswered =
-                      qNumChanged ||
-                      (p.isValidPracticeQuestion &&
-                        Boolean(p.fingerprint) &&
-                        p.fingerprint !== lastAnsweredFingerprintRef.current &&
-                        p.fingerprint !== lastAttemptedOcrFingerprintRef.current &&
-                        areDistinctPracticeQuestions(
-                          {
-                            fingerprint: lastAnsweredFingerprintRef.current,
-                            question: lastAnsweredQuestionRef.current,
-                            options: lastAnsweredOptionsRef.current,
-                          },
-                          {
-                            fingerprint: p.fingerprint,
-                            question: p.question,
-                            options: p.options,
-                          }
-                        ) &&
-                        areDistinctPracticeQuestions(
-                          {
-                            fingerprint: lastAttemptedOcrFingerprintRef.current,
-                            question: lastAttemptedQuestionRef.current,
-                            options: lastAttemptedOptionsRef.current,
-                          },
-                          {
-                            fingerprint: p.fingerprint,
-                            question: p.question,
-                            options: p.options,
-                          }
-                        ));
+                      !matchesSameBaseline &&
+                      (qNumChanged ||
+                        (p.isValidPracticeQuestion &&
+                          Boolean(p.fingerprint) &&
+                          p.fingerprint !== lastAnsweredFingerprintRef.current &&
+                          p.fingerprint !== lastAttemptedOcrFingerprintRef.current &&
+                          areDistinctPracticeQuestions(
+                            {
+                              fingerprint: lastAnsweredFingerprintRef.current,
+                              question: lastAnsweredQuestionRef.current,
+                              options: lastAnsweredOptionsRef.current,
+                            },
+                            {
+                              fingerprint: p.fingerprint,
+                              question: p.question,
+                              options: p.options,
+                            }
+                          )) ||
+                        (!p.isValidPracticeQuestion &&
+                          hasSubstantialNewText &&
+                          stationaryDelta >= 0.08 &&
+                          !isSimilarPartialOcrText(
+                            rawNew,
+                            [lastAnsweredQuestionRef.current, ...lastAnsweredOptionsRef.current].join(' '),
+                            0.55
+                          )));
 
                     if (isDistinctFromAnswered) {
                       const probeGuard = canRunAutoPickAttempt({
                         triggerSource: 'auto-pick',
                         nowMs: Date.now(),
                         apiBackoffUntilMs: apiBackoffUntilRef.current,
-                        lastAttemptAtMs: Math.max(
-                          lastAiAttemptAtRef.current,
-                          usageRef.current.lastRequestTimestamp
-                        ),
+                        lastAttemptAtMs: lastAiAttemptAtRef.current,
                         cooldownMs: settingsRef.current.cooldownMs,
                         recentAutoTimestamps: autoAttemptTimestampsRef.current,
                         maxAutoPerMinute: 15,
                       });
                       autoAttemptTimestampsRef.current = probeGuard.prunedTimestamps;
                       if (probeGuard.allowed) {
+                        autoPickHoldUntilRef.current = 0;
+                        lastUnreadableAtRef.current = 0;
+                        failedRetryRef.current = { key: '', count: 0 };
                         currentParsedQuestionRef.current = p;
                         detectorRef.current.reset();
-                        await runLiveFrameCapturePipeline(video, 'auto-pick', signature);
+                        await runLiveFrameCapturePipeline(video, 'auto-pick', signature, {
+                          silentUntilConfirmed: true,
+                          preParsedOcr: p,
+                          preOcrDurationMs: probeOcr.ocrDurationMs,
+                        });
                       } else {
                         detectorRef.current.reset();
                       }
+                    } else if (rawNew) {
+                      lastBaselineRawOcrProbeRef.current = rawNew;
                     }
                   }
                 } catch {
