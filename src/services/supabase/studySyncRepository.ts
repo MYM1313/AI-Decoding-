@@ -194,15 +194,19 @@ function translatePostgrestError(err: PostgrestError, fallbackMessage: string): 
 
   if (
     err.code === 'PGRST205' ||
+    err.code === 'PGRST204' ||
     err.code === 'PGRST202' ||
     err.code === '42P01' ||
+    err.code === '42703' ||
     err.code === '42883' ||
     lower.includes('could not find the table') ||
     lower.includes('could not find the function') ||
+    lower.includes('could not find the') ||
+    lower.includes('has no field') ||
     lower.includes('does not exist')
   ) {
     return new SupabaseSyncError(
-      'Supabase study-session database tables or RPCs are not installed yet. Run the SQL migration in Supabase SQL Editor.',
+      'Supabase study-session database columns or RPCs need updating. Run the updated SQL script in Supabase SQL Editor.',
       { code: err.code || 'MIGRATION_REQUIRED', migrationRequired: true }
     );
   }

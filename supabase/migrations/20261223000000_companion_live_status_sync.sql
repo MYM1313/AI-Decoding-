@@ -3,12 +3,16 @@
 -- Adds live status columns to public.study_sessions, enables Realtime streaming,
 -- updates validate_companion_pairing, and adds bidirectional toggle RPC.
 
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+
 -- 1. Add real-time scanner live status columns to public.study_sessions
 ALTER TABLE IF EXISTS public.study_sessions
   ADD COLUMN IF NOT EXISTS scanner_live_status text NOT NULL DEFAULT 'idle',
   ADD COLUMN IF NOT EXISTS scanner_live_detail text NULL,
   ADD COLUMN IF NOT EXISTS scanner_live_visible boolean NOT NULL DEFAULT true,
   ADD COLUMN IF NOT EXISTS scanner_live_updated_at timestamptz NULL;
+
+GRANT SELECT, UPDATE ON public.study_sessions TO authenticated;
 
 DO $$
 BEGIN
@@ -133,7 +137,6 @@ BEGIN
     'sessionStatus', v_session.status,
     'syncAuthorized', v_session.sync_authorized,
     'expiresAt', v_session.expires_at,
-    'scannerId', v_session.scanner_id,
     'scannerLiveStatus', v_session.scanner_live_status,
     'scannerLiveDetail', v_session.scanner_live_detail,
     'scannerLiveVisible', v_session.scanner_live_visible,

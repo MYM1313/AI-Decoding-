@@ -457,6 +457,7 @@ export async function syncStudyContentToAuthorizedSession(
 
 // Shared fixed-topic Realtime Broadcast channels for sub-50ms live scanner status + toggle sync
 const liveBroadcastChannels = new Map<string, { channel: RealtimeChannel; ready: boolean }>();
+const pendingBroadcastStatus = new Map<string, ScannerLiveStatusState>();
 const hostToggleListeners = new Map<string, Set<(visible: boolean) => void>>();
 
 function notifyHostToggleListeners(sessionId: string, visible: boolean): void {
@@ -481,47 +482,77 @@ export function subscribeLiveStatusChannel(
   const supabase = getSupabaseClient();
   const topic = getLiveStatusChannelName(sessionId);
   let active = true;
+  let exactChannel: RealtimeChannel | null = null;
 
-  const exactChannel = supabase.channel(topic, {
-    config: { broadcast: { self: false } },
-  });
+  const setup = async () => {
+    const { data } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    if (!active) return;
+    if (data.session?.access_token) {
+      await supabase.realtime.setAuth(data.session.access_token).catch(() => undefined);
+    }
+    if (!active) return;
 
-  const entry = { channel: exactChannel, ready: false };
-  liveBroadcastChannels.set(sessionId, entry);
-
-  exactChannel
-    .on('broadcast', { event: 'scanner_status' }, (msg) => {
-      if (!active) return;
-      const p = msg?.payload as Partial<ScannerLiveStatusState> | undefined;
-      if (!p || typeof p.detail !== 'string') return;
-      handlers.onScannerStatus?.({
-        phase: normalizeScannerLivePhase(p.phase),
-        detail: p.detail,
-        visible: typeof p.visible === 'boolean' ? p.visible : true,
-        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
-        conciseAnswer: typeof p.conciseAnswer === 'string' ? p.conciseAnswer : undefined,
-        isUncertain: typeof p.isUncertain === 'boolean' ? p.isUncertain : undefined,
-      });
-    })
-    .on('broadcast', { event: 'status_toggle' }, (msg) => {
-      if (!active) return;
-      const p = msg?.payload as { visible?: boolean; updatedAt?: string } | undefined;
-      if (!p || typeof p.visible !== 'boolean') return;
-      const updatedAt = typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString();
-      handlers.onToggleChange?.(p.visible, updatedAt);
-      notifyHostToggleListeners(sessionId, p.visible);
-    })
-    .subscribe((status) => {
-      if (!active) return;
-      entry.ready = status === 'SUBSCRIBED';
+    exactChannel = supabase.channel(topic, {
+      config: { broadcast: { self: false } },
     });
+
+    const entry = { channel: exactChannel, ready: false };
+    liveBroadcastChannels.set(sessionId, entry);
+
+    exactChannel
+      .on('broadcast', { event: 'scanner_status' }, (msg) => {
+        if (!active) return;
+        const p = msg?.payload as Partial<ScannerLiveStatusState> | undefined;
+        if (!p || typeof p.detail !== 'string') return;
+        handlers.onScannerStatus?.({
+          phase: normalizeScannerLivePhase(p.phase),
+          detail: p.detail,
+          visible: typeof p.visible === 'boolean' ? p.visible : true,
+          updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+          conciseAnswer: typeof p.conciseAnswer === 'string' ? p.conciseAnswer : undefined,
+          isUncertain: typeof p.isUncertain === 'boolean' ? p.isUncertain : undefined,
+        });
+      })
+      .on('broadcast', { event: 'status_toggle' }, (msg) => {
+        if (!active) return;
+        const p = msg?.payload as { visible?: boolean; updatedAt?: string } | undefined;
+        if (!p || typeof p.visible !== 'boolean') return;
+        const updatedAt = typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString();
+        handlers.onToggleChange?.(p.visible, updatedAt);
+        notifyHostToggleListeners(sessionId, p.visible);
+      })
+      .subscribe((status) => {
+        if (!active) return;
+        entry.ready = status === 'SUBSCRIBED';
+        if (entry.ready) {
+          const pending = pendingBroadcastStatus.get(sessionId);
+          if (pending && exactChannel) {
+            pendingBroadcastStatus.delete(sessionId);
+            void exactChannel
+              .send({
+                type: 'broadcast',
+                event: 'scanner_status',
+                payload: pending,
+              })
+              .catch(() => undefined);
+          }
+        }
+      });
+  };
+
+  void setup();
 
   return () => {
     active = false;
-    if (liveBroadcastChannels.get(sessionId)?.channel === exactChannel) {
-      liveBroadcastChannels.delete(sessionId);
+    pendingBroadcastStatus.delete(sessionId);
+    if (exactChannel) {
+      const toRemove = exactChannel;
+      exactChannel = null;
+      if (liveBroadcastChannels.get(sessionId)?.channel === toRemove) {
+        liveBroadcastChannels.delete(sessionId);
+      }
+      void supabase.removeChannel(toRemove).catch(() => undefined);
     }
-    void supabase.removeChannel(exactChannel).catch(() => undefined);
   };
 }
 
@@ -557,6 +588,7 @@ export async function syncLiveScannerStatus(
 
   const existing = liveBroadcastChannels.get(sessionId);
   if (existing?.ready) {
+    pendingBroadcastStatus.delete(sessionId);
     void existing.channel
       .send({
         type: 'broadcast',
@@ -564,6 +596,8 @@ export async function syncLiveScannerStatus(
         payload: state,
       })
       .catch(() => undefined);
+  } else {
+    pendingBroadcastStatus.set(sessionId, state);
   }
 
   await publishStudySessionLiveStatus(sessionId, state);
