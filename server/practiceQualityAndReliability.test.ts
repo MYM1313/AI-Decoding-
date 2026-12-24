@@ -314,3 +314,51 @@ test('15. Network interruption: connection drop retried with exponential backoff
   assert.deepEqual(sleeps, [25]);
   assert.equal(res.answer, 'Limited royal power');
 });
+
+test('16. Deterministic article check solves silent-h/vowel-sound MCQs, rejects bare adjectives, and corrects flipped AI picks', () => {
+  // Exact screenshot case: silent-h "honorable" before noun "person" -> B. an
+  const fastHonorable = trySolveDeterministicFastPath({
+    question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+    options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+    hasImage: false,
+  });
+  assert.ok(fastHonorable);
+  assert.equal(fastHonorable.correctOption, 'B');
+  assert.equal(fastHonorable.answer, 'an');
+
+  // Consonant-sound vowel-letter word "university" -> A. a
+  const fastUniversity = trySolveDeterministicFastPath({
+    question: 'She is ____ university student.',
+    options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+    hasImage: false,
+  });
+  assert.ok(fastUniversity);
+  assert.equal(fastUniversity.correctOption, 'A');
+  assert.equal(fastUniversity.answer, 'a');
+
+  // Bare predicate adjective without noun MUST return null (takes no article)
+  const bareAdj = trySolveDeterministicFastPath({
+    question: 'He is ____ honest.',
+    options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+    hasImage: false,
+  });
+  assert.equal(bareAdj, null);
+
+  // Post-AI verifier corrects a wrong/flipped AI pick (A. a -> B. an)
+  const corrected = verifyPracticeAnalysis({
+    question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+    options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+    correctOption: 'A',
+    answer: 'a',
+    explanation: '',
+    confidence: 0.72,
+    ambiguity: '',
+    isIncomplete: false,
+    hasImage: true,
+    ocrConfidence: 0.9,
+  });
+  assert.equal(corrected.correctOption, 'B');
+  assert.equal(corrected.answer, 'an');
+  assert.equal(corrected.verification.verified, true);
+});
+

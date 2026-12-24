@@ -283,9 +283,27 @@ export function reconcileSourceOptions(
 
   // On image-backed scans, Vision AI sees pixels directly and preserves the true visual placement
   // of options (avoiding scrambled multi-column local OCR reading order).
+  // However, if source options already have valid sequential labels AND the exact same multiset of
+  // option bodies, keep canonical source order so Vision cannot silently swap A/B/C/D across frames.
   if (opts.hasImage && cleanAi.length >= 2) {
     const aiIssues = hasOptionGapOrDuplicate(cleanAi);
     if (!aiIssues.hasDuplicate && !aiIssues.hasGap) {
+      const srcIssues = hasOptionGapOrDuplicate(cleanSource);
+      const srcAllLabeled = cleanSource.every((o) => parseOptionLabelAndBody(o).code !== null);
+      if (srcAllLabeled && !srcIssues.hasDuplicate && !srcIssues.hasGap && cleanAi.length === cleanSource.length) {
+        const srcBodiesSorted = cleanSource
+          .map((o) => normalizeNormText(parseOptionLabelAndBody(o).body))
+          .sort();
+        const aiBodiesSorted = cleanAi
+          .map((o) => normalizeNormText(parseOptionLabelAndBody(o).body))
+          .sort();
+        const sameBodyMultiset =
+          srcBodiesSorted.every((b) => b.length > 0) &&
+          srcBodiesSorted.every((b, idx) => b === aiBodiesSorted[idx]);
+        if (sameBodyMultiset) {
+          return { options: cleanSource, sourceMismatchNote: null };
+        }
+      }
       return { options: cleanAi, sourceMismatchNote: null };
     }
   }
@@ -2297,6 +2315,32 @@ export function verifyPracticeAnalysis(input: VerificationInput): VerificationRe
     }
   }
 
+  // 5b. Strictly guarded deterministic English grammar & article (a/an) verification
+  const ocrReliableForGrammar =
+    !input.hasImage ||
+    input.ocrConfidence === undefined ||
+    !Number.isFinite(input.ocrConfidence) ||
+    input.ocrConfidence >= 0.72;
+  if (!missingVisual && !abstained && !advMathCheck && ocrReliableForGrammar && options.length >= 2) {
+    const deterministicGrammar =
+      trySolveDeterministicArticleFastPath(input.question, options) ??
+      trySolveDeterministicGrammarFastPath(input.question, options);
+    if (deterministicGrammar) {
+      checksPerformed.push(...deterministicGrammar.checksPerformed);
+      const normCurrentAns = normalizeNormText(parseOptionLabelAndBody(answer).body || answer);
+      const normExpectedAns = normalizeNormText(deterministicGrammar.rawBody);
+      if (
+        correctOption !== deterministicGrammar.code ||
+        (normCurrentAns && normCurrentAns !== normExpectedAns)
+      ) {
+        correctOption = deterministicGrammar.code;
+        answer = deterministicGrammar.rawBody;
+        // Deterministic rule proved the exact answer; keep confidence honest and prevent flipping
+        confidence = Math.max(confidence, 0.92);
+      }
+    }
+  }
+
   // 6. Explanation <-> correctOption <-> answer consistency check for MCQ
   if (!missingVisual && parsedOpts.length >= 2) {
     checksPerformed.push('MCQ option label & answer-text alignment check');
@@ -2718,6 +2762,227 @@ function trySolveDeterministicGrammarFastPath(
  * Returns null whenever any context, symbol clarity, option match, or verification check is uncertain
  * so those cases flow seamlessly to Vision / AI + full verification.
  */
+const SILENT_H_VOWEL_SOUND_WORDS = new Set([
+  'honest',
+  'honesty',
+  'honestly',
+  'honorable',
+  'honourable',
+  'honor',
+  'honour',
+  'honorary',
+  'hour',
+  'hourly',
+  'heir',
+  'heiress',
+  'heirloom',
+]);
+
+const CONSONANT_SOUND_VOWEL_WORDS = new Set([
+  'university',
+  'uniform',
+  'unique',
+  'uniquely',
+  'unit',
+  'union',
+  'united',
+  'universal',
+  'useful',
+  'useless',
+  'usual',
+  'european',
+  'eulogy',
+  'euphemism',
+  'euro',
+  'ewe',
+  'one-way',
+  'one-eyed',
+  'one-time',
+  'once-in-a-lifetime',
+]);
+
+const VOWEL_SOUND_ACRONYMS = new Set([
+  'MBA',
+  'MLA',
+  'MP',
+  'FBI',
+  'NGO',
+  'NRI',
+  'SMS',
+  'HTML',
+  'HTTP',
+  'FIR',
+  'RBI',
+  'SBI',
+  'LCD',
+  'LED',
+  'SQL',
+  'API',
+  'SOS',
+  'X-RAY',
+  'M.A.',
+  'M.SC.',
+  'M.COM.',
+  'F.I.R.',
+  'L.L.B.',
+]);
+
+const CONSONANT_SOUND_ACRONYMS = new Set([
+  'USB',
+  'UFO',
+  'URL',
+  'NASA',
+  'UNESCO',
+  'NATO',
+  'UNICEF',
+  'VIP',
+  'B.A.',
+  'B.SC.',
+  'B.COM.',
+]);
+
+const ARTICLE_SUPERLATIVE_OR_UNIQUE_RE =
+  /^(?:best|worst|most|least|only|same|first|second|third|last|next|previous|main|whole|entire|chief|sole|sun|moon|earth|world|sky|universe|equator|north|south|east|west|prime\s+minister|president|capital|tallest|biggest|smallest|largest|highest|lowest|fastest|slowest|oldest|youngest|longest|shortest|richest|poorest)\b/i;
+
+const ARTICLE_NON_NOUN_TAIL_RE =
+  /^(?:who|which|that|when|where|because|although|though|and|but|or|if|unless|while|than|to|for|with|in|on|at|from|of|by)$/i;
+
+/**
+ * Strictly guarded zero-guess deterministic solver for unambiguous English indefinite-article
+ * ("a" vs "an") fill-in-the-blank MCQs, including silent-h words ("an honorable person") and
+ * consonant-sound vowel-letter words ("a university"). Returns null whenever "the" or
+ * "no article" could plausibly fit.
+ */
+function trySolveDeterministicArticleFastPath(
+  question: string,
+  sortedOptions: string[]
+): { code: string; rawBody: string; checksPerformed: string[] } | null {
+  if (sortedOptions.length < 2 || sortedOptions.length > 6) return null;
+
+  const clean = question
+    .replace(/^(?:q(?:uestion)?\s*\.?\s*(?:no\.?|number|#)?\s*\d+\s*[.:)\-]?\s*|\d+[).]\s+)/i, '')
+    .trim();
+  if (!clean || clean.length > 220) return null;
+
+  const blankMatches = clean.match(/_{2,}|\.{3,}/g);
+  if (!blankMatches || blankMatches.length !== 1) return null;
+
+  const blankIdx = clean.search(/_{2,}|\.{3,}/);
+  const blankMatch = /(?:_{2,}|\.{3,})/.exec(clean);
+  if (blankIdx < 0 || !blankMatch) return null;
+
+  const beforeBlank = clean.slice(0, blankIdx).replace(/["'“”‘’]/g, '').trim();
+  const afterBlank = clean
+    .slice(blankIdx + blankMatch[0].length)
+    .replace(/^[,;:]+/, '')
+    .trim();
+  if (!beforeBlank || !afterBlank) return null;
+
+  // Validate option bodies are strictly article choices
+  const parsedOpts = sortedOptions.map((opt, idx) => {
+    const info = parseOptionLabelAndBody(opt);
+    const bodyClean = (info.body || opt.trim()).trim().replace(/[.!?]+$/, '').trim();
+    const lower = bodyClean.toLowerCase();
+    return {
+      code: info.code ?? (idx < 6 ? String.fromCharCode(65 + idx) : ''),
+      rawBody: info.body || opt.trim(),
+      lower,
+    };
+  });
+
+  const allowedArticleChoice = (w: string) =>
+    w === 'a' ||
+    w === 'an' ||
+    w === 'the' ||
+    w === 'no article' ||
+    w === 'no article needed' ||
+    w === 'no article required' ||
+    w === 'zero article' ||
+    w === 'none' ||
+    w === 'none of the above' ||
+    w === 'none of these' ||
+    w === '-';
+
+  if (parsedOpts.some((o) => !o.code || !allowedArticleChoice(o.lower))) {
+    return null;
+  }
+  const hasA = parsedOpts.some((o) => o.lower === 'a');
+  const hasAn = parsedOpts.some((o) => o.lower === 'an');
+  if (!hasA || !hasAn) return null;
+
+  // Require an unambiguous singular predicate/verb context immediately preceding the blank
+  const singularFrameOk =
+    /(?:^|\b)(?:he|she|it|this|that|there|my\s+[a-z]+|his\s+[a-z]+|her\s+[a-z]+|our\s+[a-z]+|your\s+[a-z]+|their\s+[a-z]+)\s+(?:is|was|seems|appears|looks|remains|became|becomes)$/i.test(
+      beforeBlank
+    ) ||
+    /(?:^|\b)i\s+(?:am|was)$/i.test(beforeBlank) ||
+    /\b(?:is|was|am)\s+(?:not\s+|such\s+|quite\s+|rather\s+|only\s+|just\s+|truly\s+|really\s+)?$/i.test(
+      beforeBlank
+    ) && !/\b(?:only|just)\s*$/i.test(beforeBlank) && !/\b(?:what|which|who)\s+is$/i.test(beforeBlank);
+
+  if (!singularFrameOk) return null;
+
+  if (ARTICLE_SUPERLATIVE_OR_UNIQUE_RE.test(afterBlank)) return null;
+
+  const afterTokens = afterBlank
+    .replace(/[.!?,;:]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (afterTokens.length === 0) return null;
+
+  // Reject bare predicate adjective (e.g., "He is ___ honest." -> takes NO article!)
+  // Require a noun following an adjective (or at least 2 words where the next word is not a clause connector).
+  const firstRaw = afterTokens[0];
+  const firstLower = firstRaw.toLowerCase();
+  const secondLower = (afterTokens[1] ?? '').toLowerCase();
+  if (
+    /^(?:honest|honorable|honourable|important|interesting|urgent|useful|useless|unique|usual|ugly|old|angry|easy|european|united|able|alive|aware|afraid|alone|happy|sad|tall|short|good|bad|big|small)$/i.test(
+      firstLower
+    ) &&
+    (!secondLower || ARTICLE_NON_NOUN_TAIL_RE.test(secondLower))
+  ) {
+    return null;
+  }
+
+  // Classify phonetic onset strictly
+  let expectedArticle: 'a' | 'an' | null = null;
+  const upperToken = firstRaw.toUpperCase();
+  if (VOWEL_SOUND_ACRONYMS.has(upperToken)) {
+    expectedArticle = 'an';
+  } else if (CONSONANT_SOUND_ACRONYMS.has(upperToken)) {
+    expectedArticle = 'a';
+  } else if (SILENT_H_VOWEL_SOUND_WORDS.has(firstLower)) {
+    expectedArticle = 'an';
+  } else if (CONSONANT_SOUND_VOWEL_WORDS.has(firstLower)) {
+    expectedArticle = 'a';
+  } else if (/^[a-z]+(?:-[a-z]+)?$/i.test(firstRaw) && !/^[A-Z]{2,}$/.test(firstRaw)) {
+    // Reject ambiguous leading letters (h, u, eu, one/once) unless explicitly listed above
+    if (/^(?:h|u|eu|ew|one|once)/i.test(firstLower)) {
+      return null;
+    }
+    if (/^[aeio]/i.test(firstLower)) {
+      expectedArticle = 'an';
+    } else if (/^[bcdfgjklmnpqrstvwxyz]/i.test(firstLower)) {
+      expectedArticle = 'a';
+    }
+  }
+
+  if (!expectedArticle) return null;
+
+  const matched = parsedOpts.filter((o) => o.lower === expectedArticle);
+  if (matched.length !== 1) return null;
+
+  return {
+    code: matched[0].code,
+    rawBody: matched[0].rawBody,
+    checksPerformed: [
+      `Deterministic phonetic article check ("${firstRaw}" takes "${expectedArticle}")`,
+      'Single-option indefinite-article & adjective-noun check',
+    ],
+  };
+}
+
 export function trySolveDeterministicFastPath(
   input: DeterministicFastPathInput
 ): DeterministicFastPathResult | null {
@@ -2789,7 +3054,9 @@ export function trySolveDeterministicFastPath(
       answer = matchingOpts[0].rawBody;
     }
   } else {
-    const grammarMatch = trySolveDeterministicGrammarFastPath(question, sortedOptions);
+    const grammarMatch =
+      trySolveDeterministicArticleFastPath(question, sortedOptions) ??
+      trySolveDeterministicGrammarFastPath(question, sortedOptions);
     if (!grammarMatch) return null;
     solverKind = 'english-grammar';
     correctOption = grammarMatch.code;

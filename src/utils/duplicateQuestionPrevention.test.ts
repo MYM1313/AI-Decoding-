@@ -248,3 +248,62 @@ test('buildCompanionStudyPayload and SolvingTimer preserve wall-clock countdown 
   assert.ok(match, 'Expected countdown value to render');
   assert.notEqual(match[1], '00:30');
 });
+
+test('watermark stamps, ticking timers, blank-length jitter, and reordered identical options never flip an answered question', () => {
+  // Same question with different blank length, portal timer, saved timestamp, and stray 10-digit stamp
+  assert.equal(
+    areDistinctPracticeQuestions(
+      {
+        question: 'Question 2: He is ____ honorable person who always speaks the truth. 4521624632 00:19:57',
+        options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+      },
+      {
+        question: 'Q2\nHe is ___ honorable person who always speaks the truth. 4521624631 00:19:52',
+        options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+      }
+    ),
+    false
+  );
+
+  // Same question with options read in a different order across Vision frames must still match
+  assert.equal(
+    areDistinctPracticeQuestions(
+      {
+        question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+        options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+      },
+      {
+        question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+        options: ['A. an', 'B. a', 'C. No article needed', 'D. the'],
+      }
+    ),
+    false
+  );
+
+  // Once Option B is locked, a second conflicting Option A response for the reordered/noisy scan MUST preserve Option B
+  const initial = createEmptyQuestionSessionState();
+  const locked = completeQuestionSession(
+    initial,
+    makeRecord({
+      id: 'q2-locked',
+      question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+      options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+      correctOption: 'B',
+      answer: 'an',
+    })
+  );
+  const conflicting = completeQuestionSession(
+    locked.state,
+    makeRecord({
+      id: 'q2-flipped',
+      question: 'Q2: He is ___ honorable person who always speaks the truth. 4521624631',
+      options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+      correctOption: 'A',
+      answer: 'a',
+    })
+  );
+  assert.equal(conflicting.isNewQuestion, false);
+  assert.equal(conflicting.preservedResult.correctOption, 'B');
+  assert.equal(conflicting.preservedResult.answer, 'an');
+});
+

@@ -102,7 +102,7 @@ export function resolveServerRequestFingerprint(input: ServerLockKeyInput): {
     !referencesVisual &&
     (input.ocrConfidence === undefined ||
       input.ocrConfidence >= 0.45 ||
-      (cleanOptions.length >= 2 && cleanQuestion.length >= 14));
+      (cleanOptions.length >= 2 && (cleanQuestion.length >= 14 || input.ocrConfidence >= 0.30)));
 
   if (hasReliableOcrForImage && textFingerprint) {
     return {
@@ -397,6 +397,26 @@ export class PracticeRequestLockManager {
     const sharedPromise = executor(controller.signal)
       .then((result) => {
         if (isCacheableCompletedAnalysis(result)) {
+          const referencesVisual = MISSING_VISUAL_OR_PASSAGE_RE.test(result.question);
+          if (!referencesVisual) {
+            const resultFp = computeContentFingerprint(result.question, result.options);
+            const existingCanonical = this.findEquivalentCompleted(
+              { question: result.question, options: result.options },
+              resultFp
+            );
+            if (existingCanonical) {
+              // Bind this exact image/request lockKey to the canonical first answer so future
+              // identical frames hit cache immediately and NEVER flip options (e.g. A -> B).
+              this.completed.delete(resolved.lockKey);
+              this.completed.set(resolved.lockKey, {
+                ...existingCanonical,
+                key: resolved.lockKey,
+                completedAtMs: this.nowMs(),
+              });
+              this.stats.cacheHits += 1;
+              return existingCanonical.result;
+            }
+          }
           this.storeCompleted(resolved.lockKey, result, input);
         }
         return result;

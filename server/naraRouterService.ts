@@ -305,21 +305,21 @@ const FAST_SYSTEM_PROMPT = [
   'Fast academic question solver. Output strict JSON only, no markdown fences:',
   '{"hasQuestion":boolean,"question":string,"options":string[],"correctOption":string,"answer":string,"confidence":number,"ambiguity":string,"isIncomplete":boolean}',
   'Rules:',
-  '- Silently verify wording, grammar/subject-verb agreement, and exact option match before outputting JSON.',
+  '- Silently verify wording, grammar (a/an sound, subject-verb), and exact option match before JSON.',
   '- Do NOT generate any explanation or reasoning prose.',
   '- Always pick the single best correctOption (A-F or 1-6) and copy its exact text into answer whenever options exist, even at low confidence (0.01-0.35). Never output "N/A" when options are visible.',
-  '- Preserve question wording and option order verbatim; use "" for ambiguity when clear.',
+  '- Preserve wording and option order verbatim; use "" for ambiguity when clear.',
 ].join('\n');
 
 const SYSTEM_PROMPT = [
   'Academic practice-question solver & OCR parser. Output strict JSON only, no markdown fences:',
   '{"hasQuestion":boolean,"question":string,"options":string[],"correctOption":string,"answer":string,"confidence":number,"ambiguity":string,"isIncomplete":boolean,"items":[{"question":string,"options":string[],"correctOption":string,"answer":string}]}',
   'Rules:',
-  '- Silently verify across multiple passes before outputting JSON: (1) re-read the full question, options, and negations (NOT/EXCEPT/FALSE/LEAST); (2) solve independently from scratch, checking signs, units, precedence, and edge cases; (3) eliminate wrong distractors and verify by substitution or dimensional check; (4) confirm correctOption letter/number matches the exact option text copied into answer.',
+  '- Silently verify across multiple passes before outputting JSON: (1) re-read the full question, options, and negations (NOT/EXCEPT/FALSE/LEAST); (2) solve independently from scratch, checking signs, units, precedence, grammar/articles (a/an by pronunciation, e.g., "an honorable/hour/honest", "a university/uniform/one-way"), and edge cases; (3) eliminate wrong distractors and verify by substitution or dimensional check; (4) confirm correctOption letter/number matches the exact option text copied into answer.',
   '- Do NOT generate any explanation or reasoning prose.',
   '- Ignore headers, marks (+4/-1), question IDs, browser/UI chrome, and solved answers.',
   '- Ignore ALL repeating diagonal, tilted, or semi-transparent watermark stamps (student names, roll/ID/phone numbers, emails, logos, or tiled background text overlapping the question or options). Never transcribe watermark text into question or options; focus 100% on the dark horizontal question and answer options.',
-  '- Split-screen online exam portals (left pane "Question N" + stem, right pane "Select an option" + unlabeled radio-button cards): ignore top exam title/timer/saved/Finish Assessment bar, palette numbers, Revisit Later, Select an option, Clear Response, Previous/Next, and footer/contact/phone lines. Keep the visible question number prefix (e.g. "Question 4: ") in "question", assign the unlabeled right-pane options A, B, C, D (top-to-bottom) in exact order, copy the exact option text into answer, and double-check grammar/subject-verb agreement on fill-in-the-blank stems (treat "____" or blank gaps as the missing word).',
+  '- Split-screen online exam portals (left pane "Question N" + stem, right pane "Select an option" + unlabeled radio-button cards): ignore top exam title/timer/saved/Finish Assessment bar, palette numbers, Revisit Later, Select an option, Clear Response, Previous/Next, and footer/contact/phone lines. Keep the visible question number prefix (e.g. "Question 4: ") in "question", assign the unlabeled right-pane options A, B, C, D (top-to-bottom) in exact order, copy the exact option text into answer, and double-check grammar/subject-verb agreement/articles on fill-in-the-blank stems (treat "____" or blank gaps as the missing word).',
   '- Preserve wording, math signs (+,-,×,÷,=,≠,<,>,≤,≥,±), exponents, subscripts, fractions, and option order/labels (A-F or 1-6) verbatim.',
   '- 1 question: omit "items". 1 full + 1 cut fragment: solve only the full one. 2 complete questions: solve both in "items".',
   '- Always pick the single best correctOption (A-F or 1-6) and exact matching answer whenever options exist, EVEN at very low confidence (0.01-0.35). Never output correctOption="N/A" when options are visible.',
@@ -542,7 +542,7 @@ export function buildNaraRouterChatPayload(
     ],
     max_tokens: maxTokens,
     temperature: 0,
-    top_p: 0.95,
+    top_p: 1,
     stream: false,
     response_format: { type: 'json_object' },
   };
@@ -1030,12 +1030,24 @@ export function parseNaraRouterAnalyzeResponse(
       const srcItemOpts = (payload.options ?? [])
         .filter((o) => o.startsWith(prefix))
         .map((o) => o.slice(prefix.length).trim());
+      const rawItemCode = normalizeOptionCode(it.correctOption, rawItemOpts, ans);
+      const rawItemMatchedBody =
+        rawItemOpts.length >= 2 && rawItemCode !== 'N/A'
+          ? (() => {
+              const found = rawItemOpts.find((o, idx) => {
+                const info = parseOptionLabelAndBody(o);
+                return (info.code ?? (idx < 6 ? String.fromCharCode(65 + idx) : '')) === rawItemCode;
+              });
+              return found ? parseOptionLabelAndBody(found).body || found : '';
+            })()
+          : '';
       const reconciledOpts = ensureOptionPrefixesWhenUnlabeled(
         reconcileSourceOptions(srcItemOpts, rawItemOpts, { hasImage }).options,
         it.correctOption
       );
-      const rawOpt = normalizeOptionCode(it.correctOption, reconciledOpts, ans);
-      const alignedItem = alignOptionCodeWithAnswer(rawOpt, reconciledOpts, ans);
+      const ansForAlign = ans || rawItemMatchedBody;
+      const rawOpt = normalizeOptionCode(it.correctOption, reconciledOpts, ansForAlign);
+      const alignedItem = alignOptionCodeWithAnswer(rawOpt, reconciledOpts, ansForAlign);
       if (!q || !alignedItem.answer) continue;
 
       const verifiedItem = verifyPracticeAnalysis({
@@ -1172,6 +1184,22 @@ export function parseNaraRouterAnalyzeResponse(
     }
   }
 
+  // Capture the option body pointed to by the AI's raw correctOption BEFORE reconciling option order,
+  // so if reconciliation restores canonical source order we remap the letter instead of flipping the answer.
+  const preReconcileCode = !multiItems
+    ? normalizeOptionCode(correctOption, cleanedOptions, answer)
+    : 'N/A';
+  const preReconcileOptionBody =
+    !multiItems && cleanedOptions.length >= 2 && preReconcileCode !== 'N/A'
+      ? (() => {
+          const found = cleanedOptions.find((o, idx) => {
+            const info = parseOptionLabelAndBody(o);
+            return (info.code ?? (idx < 6 ? String.fromCharCode(65 + idx) : '')) === preReconcileCode;
+          });
+          return found ? parseOptionLabelAndBody(found).body || found : '';
+        })()
+      : '';
+
   const reconciledSingle = !multiItems
     ? reconcileSourceOptions(fallbackOptions, cleanedOptions, { hasImage })
     : {
@@ -1199,8 +1227,17 @@ export function parseNaraRouterAnalyzeResponse(
 
   let verificationSummary: VerificationSummary | undefined;
   if (!multiItems) {
-    const normalizedCode = normalizeOptionCode(correctOption, finalOptions, answer);
-    const aligned = alignOptionCodeWithAnswer(normalizedCode, finalOptions, answer);
+    const answerIsBareLabel = Boolean(
+      answer &&
+        parseOptionLabelAndBody(answer).code &&
+        !parseOptionLabelAndBody(answer).body
+    );
+    const answerForAlign =
+      preReconcileOptionBody && (!answer.trim() || answerIsBareLabel)
+        ? preReconcileOptionBody
+        : answer;
+    const normalizedCode = normalizeOptionCode(correctOption, finalOptions, answerForAlign);
+    const aligned = alignOptionCodeWithAnswer(normalizedCode, finalOptions, answerForAlign);
     const verified = verifyPracticeAnalysis({
       question: finalQuestion,
       options: finalOptions,

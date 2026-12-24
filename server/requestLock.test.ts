@@ -387,3 +387,65 @@ test('image frames with OCR jitter or low confidence coalesce to 1 call; next qu
   assert.equal(r4.lockRole, 'leader');
 });
 
+test('image-only frames with different JPEG bytes lock onto the first canonical answer and never flip A -> B', async () => {
+  const lock = new PracticeRequestLockManager({ ttlMs: 60_000 });
+  let calls = 0;
+
+  // Frame 1 has NO OCR text (pure Crop Division / Vision mode) -> AI returns Option B ("an")
+  const first = await lock.runWithLock(
+    {
+      imageBase64: Buffer.from('jpeg-frame-timer-1957').toString('base64'),
+      mimeType: 'image/jpeg',
+    },
+    async () => {
+      calls += 1;
+      return makeSolvedPayload({
+        question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+        options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+        correctOption: 'B',
+        answer: 'an',
+      });
+    }
+  );
+  assert.equal(calls, 1);
+  assert.equal(first.result.correctOption, 'B');
+  assert.equal(first.result.answer, 'an');
+
+  // Frame 2 has completely different JPEG bytes (e.g. timer tick) and AI tries to flip to Option A ("a")
+  const second = await lock.runWithLock(
+    {
+      imageBase64: Buffer.from('jpeg-frame-timer-1952-different-bytes').toString('base64'),
+      mimeType: 'image/jpeg',
+    },
+    async () => {
+      calls += 1;
+      return makeSolvedPayload({
+        question: 'Q2: He is ___ honorable person who always speaks the truth.',
+        options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+        correctOption: 'A',
+        answer: 'a',
+      });
+    }
+  );
+  assert.equal(calls, 2);
+  // Post-AI canonical lock MUST keep Option B ("an"), never flipping to A ("a")
+  assert.equal(second.result.correctOption, 'B');
+  assert.equal(second.result.answer, 'an');
+
+  // Frame 3 repeating Frame 2's exact bytes now hits cache immediately (still 2 calls)
+  const third = await lock.runWithLock(
+    {
+      imageBase64: Buffer.from('jpeg-frame-timer-1952-different-bytes').toString('base64'),
+      mimeType: 'image/jpeg',
+    },
+    async () => {
+      calls += 1;
+      return makeSolvedPayload({ correctOption: 'C', answer: 'the' });
+    }
+  );
+  assert.equal(calls, 2);
+  assert.equal(third.lockRole, 'cache-hit');
+  assert.equal(third.result.correctOption, 'B');
+});
+
+

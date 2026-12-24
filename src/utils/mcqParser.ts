@@ -147,7 +147,11 @@ export function normalizePracticeText(text: string): string {
  */
 function canonicalizeForFingerprint(text: string): string {
   return normalizePracticeText(text)
-    .replace(/[•·▪▸▹◦●○■□|~`]/g, ' ')
+    .replace(/\bsaved\s*:?\s*\d+\s*(?:seconds?|secs?|minutes?|mins?)\s*ago\b/g, ' ')
+    .replace(/\bassessment\s+time\s*:?\s*\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}:\d{2}\b/g, ' ')
+    .replace(/_{2,}/g, '___')
+    .replace(/[•·▪▸▹◦●○◯◎◉■□|~`]/g, ' ')
     .replace(/\b([a-z]{2,}):\s+/g, '$1 ')
     .replace(/\s*([=<>+*/^(),])\s*/g, '$1')
     .replace(/(\d|\)|[a-z])\s*-\s*(\d|\(|[a-z])/g, (full, lhs: string, rhs: string) => {
@@ -175,7 +179,7 @@ function stripLeadingQuestionNumberForFingerprint(question: string): string {
   if (isMultiQuestion) return trimmed;
   return trimmed
     .replace(
-      /^(?:q(?:uestion)?\s*\.?\s*\d+\s*[.:)\-]?\s+|question\s*[:.]\s+|\(\d+\)\s+|\d+[.)]\s+)/i,
+      /^(?:q(?:uestion)?\s*\.?\s*(?:no\.?|number|#)?\s*\d+\s*(?:[.:)\-]?\s+|\n+)|question\s*[:.]\s+|\(\d+\)\s+|\d+[.)]\s+)/i,
       ''
     )
     .trim();
@@ -1849,6 +1853,14 @@ function isMinorOcrVariation(prevText: string, nextText: string): boolean {
  * even when their stems share high vocabulary overlap (e.g., added/removed NOT/EXCEPT,
  * changed operator + vs - or > vs <, changed trig/log function, changed number, or different options).
  */
+function stripStandaloneWatermarkNumbers(stem: string): string {
+  // Remove 8-14 digit watermark/roll/phone tokens only when NOT part of a math expression
+  return stem
+    .replace(/(^|\s)\d{8,14}(?=\s|$)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function areDistinctPracticeQuestions(
   prev: { fingerprint?: string; question: string; options?: string[] },
   next: { fingerprint?: string; question: string; options?: string[] },
@@ -1879,48 +1891,78 @@ export function areDistinctPracticeQuestions(
   if (
     sigA.constraints !== sigB.constraints ||
     sigA.functions !== sigB.functions ||
-    sigA.operators !== sigB.operators ||
-    sigA.numbers !== sigB.numbers
+    sigA.operators !== sigB.operators
   ) {
     return true;
   }
-
-  // Distinct answer choices even if stem looks similar
-  const prevOptsClean = (prev.options ?? [])
-    .map((o) => canonicalizeForFingerprint(stripOptionLabelForFingerprint(o).body))
-    .filter(Boolean)
-    .join(' ');
-  const nextOptsClean = (next.options ?? [])
-    .map((o) => canonicalizeForFingerprint(stripOptionLabelForFingerprint(o).body))
-    .filter(Boolean)
-    .join(' ');
-
-  if (prevOptsClean && nextOptsClean) {
-    const optSigA = extractSemanticConstraintSignature(prevOptsClean);
-    const optSigB = extractSemanticConstraintSignature(nextOptsClean);
-    if (
-      optSigA.constraints !== optSigB.constraints ||
-      optSigA.functions !== optSigB.functions ||
-      optSigA.operators !== optSigB.operators ||
-      optSigA.numbers !== optSigB.numbers
-    ) {
+  const prevStemNoStamp = stripStandaloneWatermarkNumbers(prevStem);
+  const nextStemNoStamp = stripStandaloneWatermarkNumbers(nextStem);
+  const numbersDiffer = sigA.numbers !== sigB.numbers;
+  if (numbersDiffer) {
+    const noStampSigA = extractSemanticConstraintSignature(prevStemNoStamp);
+    const noStampSigB = extractSemanticConstraintSignature(nextStemNoStamp);
+    const onlyWatermarkStampDiff =
+      prevStemNoStamp !== prevStem || nextStemNoStamp !== nextStem
+        ? noStampSigA.numbers === noStampSigB.numbers &&
+          (prevStemNoStamp === nextStemNoStamp ||
+            isMinorOcrVariation(prevStemNoStamp, nextStemNoStamp) ||
+            !hasMateriallyChanged(prevStemNoStamp, nextStemNoStamp, similarityThreshold))
+        : false;
+    if (!onlyWatermarkStampDiff) {
       return true;
     }
-    if (
-      hasMateriallyChanged(prevOptsClean, nextOptsClean, 0.78) &&
-      !isMinorOcrVariation(prevOptsClean, nextOptsClean)
-    ) {
-      return true;
+  }
+
+  // Distinct answer choices even if stem looks similar
+  const prevOptBodies = (prev.options ?? [])
+    .map((o) => canonicalizeForFingerprint(stripOptionLabelForFingerprint(o).body))
+    .filter(Boolean);
+  const nextOptBodies = (next.options ?? [])
+    .map((o) => canonicalizeForFingerprint(stripOptionLabelForFingerprint(o).body))
+    .filter(Boolean);
+
+  const prevOptsClean = prevOptBodies.join(' ');
+  const nextOptsClean = nextOptBodies.join(' ');
+
+  // Treat identical option sets read in a different order across Vision frames as equivalent
+  const sameOptionMultiset =
+    prevOptBodies.length >= 2 &&
+    prevOptBodies.length === nextOptBodies.length &&
+    [...prevOptBodies].sort().join('\u0000') === [...nextOptBodies].sort().join('\u0000');
+
+  if (prevOptsClean && nextOptsClean) {
+    if (!sameOptionMultiset) {
+      const optSigA = extractSemanticConstraintSignature(prevOptsClean);
+      const optSigB = extractSemanticConstraintSignature(nextOptsClean);
+      if (
+        optSigA.constraints !== optSigB.constraints ||
+        optSigA.functions !== optSigB.functions ||
+        optSigA.operators !== optSigB.operators ||
+        optSigA.numbers !== optSigB.numbers
+      ) {
+        return true;
+      }
+      if (
+        hasMateriallyChanged(prevOptsClean, nextOptsClean, 0.78) &&
+        !isMinorOcrVariation(prevOptsClean, nextOptsClean)
+      ) {
+        return true;
+      }
     }
   } else if ((prev.options?.length ?? 0) > 0 && (next.options?.length ?? 0) > 0 && prevOptsClean !== nextOptsClean) {
     return true;
   }
 
-  if (isMinorOcrVariation(prevStem, nextStem)) {
+  const stemA = numbersDiffer ? prevStemNoStamp : prevStem;
+  const stemB = numbersDiffer ? nextStemNoStamp : nextStem;
+  if (stemA === stemB) {
+    return false;
+  }
+  if (isMinorOcrVariation(stemA, stemB)) {
     return false;
   }
 
-  return hasMateriallyChanged(prevStem, nextStem, similarityThreshold);
+  return hasMateriallyChanged(stemA, stemB, similarityThreshold);
 }
 
 export function areQuestionsEquivalent(

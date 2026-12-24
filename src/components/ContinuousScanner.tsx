@@ -1528,6 +1528,19 @@ export function ContinuousScanner({
                 .join(' ')
                 .trim();
 
+        const existingPostAi = findCompletedQuestion(loadQuestionSessionState(), {
+          fingerprint,
+          question: apiRes.data.question,
+          options: apiRes.data.options,
+        });
+        if (existingPostAi) {
+          handleCompletedDuplicate(
+            existingPostAi.entry,
+            loadQuestionSessionState().activeFingerprint
+          );
+          return;
+        }
+
         const isUncertain =
           resolvedIsIncomplete ||
           Boolean(apiAmbiguity);
@@ -1545,19 +1558,6 @@ export function ContinuousScanner({
           uncertaintyReasons: combinedAmbiguity ? [combinedAmbiguity] : [],
           fingerprint,
         });
-
-        const existingPostAi = findCompletedQuestion(loadQuestionSessionState(), {
-          fingerprint,
-          question: apiRes.data.question,
-          options: apiRes.data.options,
-        });
-        if (existingPostAi) {
-          handleCompletedDuplicate(
-            existingPostAi.entry,
-            loadQuestionSessionState().activeFingerprint
-          );
-          return;
-        }
 
         const isSameAsLast =
           triggerSource === 'auto-pick' &&

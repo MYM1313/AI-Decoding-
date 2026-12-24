@@ -267,7 +267,13 @@ function extractNormalizedWordsAndNumbers(text: string): {
   numbers: string[];
   negations: string[];
 } {
-  const lower = text.toLowerCase();
+  const lower = text
+    .toLowerCase()
+    .replace(/\bsaved\s*:?\s*\d+\s*(?:seconds?|secs?|minutes?|mins?)\s*ago\b/g, ' ')
+    .replace(/\bassessment\s+time\s*:?\s*\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}:\d{2}\b/g, ' ')
+    .replace(/(^|\s)\d{8,14}(?=\s|$)/g, '$1')
+    .replace(/_{2,}/g, '___');
   const negations = Array.from(lower.matchAll(NEGATION_WORD_RE))
     .map((m) => m[0].toLowerCase())
     .sort();

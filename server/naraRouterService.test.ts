@@ -339,3 +339,48 @@ test('parseNaraRouterAnalyzeResponse strips explanation on normal answers, salva
   assert.equal(salvaged.answer, 'Water');
 });
 
+test('buildNaraRouterChatPayload uses strict greedy decoding (temperature 0, top_p 1) and parseNaraRouterAnalyzeResponse preserves chosen option body when reordering back to source order', () => {
+  const built = buildNaraRouterChatPayload(
+    {
+      question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+      options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+    },
+    TEST_CONFIG
+  );
+  assert.equal(built.body.temperature, 0);
+  assert.equal(built.body.top_p, 1);
+
+  // Vision returned options swapped (A and B reversed) with correctOption='A' pointing to 'an'
+  const remapped = parseNaraRouterAnalyzeResponse(
+    {
+      choices: [
+        {
+          finish_reason: 'stop',
+          message: {
+            content: JSON.stringify({
+              hasQuestion: true,
+              question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+              options: ['A. an', 'B. a', 'C. the', 'D. No article needed'],
+              correctOption: 'A',
+              answer: 'A',
+              confidence: 0.96,
+              ambiguity: '',
+              isIncomplete: false,
+            }),
+          },
+        },
+      ],
+    },
+    {
+      question: 'Question 2: He is ____ honorable person who always speaks the truth.',
+      options: ['A. a', 'B. an', 'C. the', 'D. No article needed'],
+    },
+    true
+  );
+  // Canonical source order is restored AND letter remaps cleanly to B ('an'), not flipped to A ('a')!
+  assert.deepEqual(remapped.options, ['A. a', 'B. an', 'C. the', 'D. No article needed']);
+  assert.equal(remapped.correctOption, 'B');
+  assert.equal(remapped.answer, 'an');
+});
+
+
