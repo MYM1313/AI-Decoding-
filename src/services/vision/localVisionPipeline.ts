@@ -8,6 +8,7 @@ import {
   type PreparedCanvasFrame,
 } from './frameProcessor';
 import { preprocessRgbaForOcr, type AdaptiveEnhanceMetrics } from './scanGeometry';
+import type { CameraRotationDegrees } from './cameraRotation';
 
 export interface FrameCaptureResult {
   imageDataUrl?: string;
@@ -506,6 +507,7 @@ export class LocalVisionPipeline {
       scanRegion?: ScanRegion;
       objectFit?: 'contain' | 'cover';
       digitalZoom?: number;
+      rotationDegrees?: CameraRotationDegrees;
       includeSnapshotDataUrl?: boolean;
     }
   ): Promise<FrameCaptureResult | null> {
@@ -521,6 +523,7 @@ export class LocalVisionPipeline {
       viewportWidth: video.clientWidth,
       viewportHeight: video.clientHeight,
       digitalZoom: options.digitalZoom,
+      rotationDegrees: options.rotationDegrees,
       includeSnapshotDataUrl: options.includeSnapshotDataUrl,
     });
 

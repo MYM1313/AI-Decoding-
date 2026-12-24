@@ -20,6 +20,39 @@ import {
   computeTightTextContentRect,
   removeRepeatingWatermarkRgba,
 } from './watermarkRemover';
+import {
+  computeRotatedCropDimensions,
+  type CameraRotationDegrees,
+} from './cameraRotation';
+
+function drawRotatedSourceToCanvas(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLVideoElement | HTMLImageElement,
+  rect: SourceCropRect,
+  destWidth: number,
+  destHeight: number,
+  rotation: CameraRotationDegrees = 0
+): void {
+  if (rotation === 0) {
+    ctx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, destWidth, destHeight);
+    return;
+  }
+  ctx.save();
+  if (rotation === 90) {
+    ctx.translate(destWidth, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, destHeight, destWidth);
+  } else if (rotation === 180) {
+    ctx.translate(destWidth, destHeight);
+    ctx.rotate(Math.PI);
+    ctx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, destWidth, destHeight);
+  } else {
+    ctx.translate(0, destHeight);
+    ctx.rotate(-Math.PI / 2);
+    ctx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, destHeight, destWidth);
+  }
+  ctx.restore();
+}
 
 export interface PreparedCanvasFrame {
   canvas: HTMLCanvasElement;
@@ -57,6 +90,7 @@ export interface FramePreprocessOptions {
   viewportWidth?: number;
   viewportHeight?: number;
   digitalZoom?: number;
+  rotationDegrees?: CameraRotationDegrees;
   includeSnapshotDataUrl?: boolean;
 }
 
@@ -123,7 +157,8 @@ export function sampleVideoSignature(
   video: HTMLVideoElement,
   scanRegion: ScanRegion = DEFAULT_SCAN_REGION,
   objectFit: 'contain' | 'cover' = 'contain',
-  digitalZoom = 1
+  digitalZoom = 1,
+  rotationDegrees: CameraRotationDegrees = 0
 ): FrameThumbSignature | null {
   if (!isVideoElementReady(video)) return null;
 
@@ -151,7 +186,7 @@ export function sampleVideoSignature(
 
   thumbCtx.imageSmoothingEnabled = true;
   thumbCtx.imageSmoothingQuality = 'medium';
-  thumbCtx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, HI_SAMPLE_W, HI_SAMPLE_H);
+  drawRotatedSourceToCanvas(thumbCtx, video, rect, HI_SAMPLE_W, HI_SAMPLE_H, rotationDegrees);
   const { data } = thumbCtx.getImageData(0, 0, HI_SAMPLE_W, HI_SAMPLE_H);
 
   if (!hiGrayBuffer || hiGrayBuffer.length !== HI_SAMPLE_W * HI_SAMPLE_H) {
@@ -241,6 +276,7 @@ export function captureJpegForVision(
     viewportWidth?: number;
     viewportHeight?: number;
     digitalZoom?: number;
+    rotationDegrees?: CameraRotationDegrees;
     explicitSourceRect?: SourceCropRect;
   }
 ): VisionJpegCapture {
@@ -248,6 +284,7 @@ export function captureJpegForVision(
     throw new Error('Cannot capture frame from zero-dimension source.');
   }
 
+  const rotation = cropOptions?.rotationDegrees ?? 0;
   const rect = cropOptions?.explicitSourceRect
     ? cropOptions.explicitSourceRect
     : cropOptions?.scanRegion || (cropOptions?.digitalZoom && cropOptions.digitalZoom > 1)
@@ -262,11 +299,12 @@ export function captureJpegForVision(
         })
       : { sx: 0, sy: 0, sw: srcWidth, sh: srcHeight };
 
+  const rotatedDims = computeRotatedCropDimensions(rect.sw, rect.sh, rotation);
   const maxDim = Math.max(480, Math.min(1600, maxDimension));
-  const scale = Math.min(1.5, maxDim / Math.max(rect.sw, rect.sh));
+  const scale = Math.min(1.5, maxDim / Math.max(rotatedDims.width, rotatedDims.height));
   const targetScale = scale > 1 ? Math.min(1.35, scale) : scale;
-  const width = Math.max(1, Math.round(rect.sw * targetScale));
-  const height = Math.max(1, Math.round(rect.sh * targetScale));
+  const width = Math.max(1, Math.round(rotatedDims.width * targetScale));
+  const height = Math.max(1, Math.round(rotatedDims.height * targetScale));
 
   if (!visionCanvas) {
     visionCanvas = document.createElement('canvas');
@@ -281,7 +319,7 @@ export function captureJpegForVision(
 
   visionCtx.imageSmoothingEnabled = true;
   visionCtx.imageSmoothingQuality = 'high';
-  visionCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+  drawRotatedSourceToCanvas(visionCtx, source, rect, width, height, rotation);
 
   // Sampled luminance/contrast & Laplacian edge sharpness check
   const { data } = visionCtx.getImageData(0, 0, width, height);
@@ -591,13 +629,15 @@ export function extractAndPreprocessFrame(
         })
       : { sx: 0, sy: 0, sw: srcWidth, sh: srcHeight };
 
+  const rotation = options.rotationDegrees ?? 0;
+  const rotatedDims = computeRotatedCropDimensions(rect.sw, rect.sh, rotation);
   const maxDim = Math.max(960, Math.min(1800, options.maxDimension));
   // Gently upscale smaller crops (up to 1.85x) so 8pt-10pt text & superscripts gain OCR pixel height
   const desiredMax = Math.max(1200, maxDim);
-  const rawScale = desiredMax / Math.max(rect.sw, rect.sh);
-  const scale = rect.sw < 960 ? Math.min(1.85, Math.max(1, rawScale)) : Math.min(1, rawScale);
-  const width = Math.max(1, Math.round(rect.sw * scale));
-  const height = Math.max(1, Math.round(rect.sh * scale));
+  const rawScale = desiredMax / Math.max(rotatedDims.width, rotatedDims.height);
+  const scale = rotatedDims.width < 960 ? Math.min(1.85, Math.max(1, rawScale)) : Math.min(1, rawScale);
+  const width = Math.max(1, Math.round(rotatedDims.width * scale));
+  const height = Math.max(1, Math.round(rotatedDims.height * scale));
 
   let snapshotDataUrl: string | undefined;
   if (options.includeSnapshotDataUrl) {
@@ -608,7 +648,7 @@ export function extractAndPreprocessFrame(
     if (snapCanvas && snapCtx) {
       if (snapCanvas.width !== width) snapCanvas.width = width;
       if (snapCanvas.height !== height) snapCanvas.height = height;
-      snapCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+      drawRotatedSourceToCanvas(snapCtx, source, rect, width, height, rotation);
       snapshotDataUrl = snapCanvas.toDataURL('image/jpeg', 0.8);
     }
   }
@@ -626,7 +666,7 @@ export function extractAndPreprocessFrame(
 
   ocrCtx.imageSmoothingEnabled = true;
   ocrCtx.imageSmoothingQuality = 'high';
-  ocrCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+  drawRotatedSourceToCanvas(ocrCtx, source, rect, width, height, rotation);
 
   const imageData = ocrCtx.getImageData(0, 0, width, height);
   const metrics = preprocessRgbaForOcr(imageData.data, width, height);

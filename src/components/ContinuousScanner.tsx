@@ -17,6 +17,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCw,
   ScanLine,
   Square,
   SwitchCamera,
@@ -78,6 +79,15 @@ import {
   saveCameraZoom,
   type CameraZoomCapabilities,
 } from '../services/vision/cameraZoom';
+import {
+  computeRotatedVideoLayout,
+  formatCameraRotationLabel,
+  getNextCameraRotation,
+  loadSavedCameraRotation,
+  resolveEffectiveCameraRotation,
+  saveCameraRotation,
+  type CameraRotationDegrees,
+} from '../services/vision/cameraRotation';
 import {
   computeSafeExposureCompensation,
   detectCameraFocusCapabilities,
@@ -341,6 +351,49 @@ export function ContinuousScanner({
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [videoDimensions, setVideoDimensions] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [manualRotation, setManualRotation] = useState<CameraRotationDegrees | null>(() =>
+    loadSavedCameraRotation()
+  );
+  const [previewBounds, setPreviewBounds] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const effectiveRotation = resolveEffectiveCameraRotation({
+    manualRotation,
+    videoWidth: videoDimensions.w,
+    videoHeight: videoDimensions.h,
+  });
+  const effectiveRotationRef = useRef<CameraRotationDegrees>(effectiveRotation);
+  effectiveRotationRef.current = effectiveRotation;
+  useEffect(() => {
+    const el = viewportContainerRef.current;
+    if (!el) return;
+    const syncBounds = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setPreviewBounds((prev) =>
+          Math.abs(prev.w - rect.width) < 1 && Math.abs(prev.h - rect.height) < 1
+            ? prev
+            : { w: rect.width, h: rect.height }
+        );
+      }
+    };
+    syncBounds();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(syncBounds);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', syncBounds);
+    return () => window.removeEventListener('resize', syncBounds);
+  }, []);
+  const handleRotateCamera = useCallback(() => {
+    const next = getNextCameraRotation(effectiveRotationRef.current);
+    setManualRotation(next);
+    effectiveRotationRef.current = next;
+    saveCameraRotation(next);
+    // Re-anchor scene detector to the rotated horizontal orientation without losing answered text locks
+    lastAnsweredSignatureRef.current = null;
+    lastAttemptedSignatureRef.current = null;
+    detectorRef.current.reset();
+  }, []);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchEnabled, setTorchEnabled] = useState(false);
   const [zoomLevel, setZoomLevel] = useState<number>(() => loadSavedCameraZoom());
@@ -601,7 +654,8 @@ export function ContinuousScanner({
                 v,
                 settingsRef.current.scanRegion,
                 'contain',
-                digitalZoomScaleRef.current
+                digitalZoomScaleRef.current,
+                effectiveRotationRef.current
               )
             : null;
         const lockSig = captureSignature ?? liveSig;
@@ -1861,7 +1915,8 @@ export function ContinuousScanner({
           video,
           currentSettings.scanRegion,
           'contain',
-          digitalZoomScaleRef.current
+          digitalZoomScaleRef.current,
+          effectiveRotationRef.current
         );
 
       // Capture cropped JPEG synchronously before async OCR so the exact frame matches
@@ -1884,6 +1939,7 @@ export function ContinuousScanner({
             viewportWidth: video.clientWidth,
             viewportHeight: video.clientHeight,
             digitalZoom: digitalZoomScaleRef.current,
+            rotationDegrees: effectiveRotationRef.current,
           }
         );
       } catch (err: unknown) {
@@ -1942,6 +1998,7 @@ export function ContinuousScanner({
                 scanRegion: currentSettings.scanRegion,
                 objectFit: 'contain',
                 digitalZoom: digitalZoomScaleRef.current,
+                rotationDegrees: effectiveRotationRef.current,
               });
 
           if (!mountedRef.current) return;
@@ -2484,7 +2541,8 @@ export function ContinuousScanner({
           v,
           settingsRef.current.scanRegion,
           'contain',
-          digitalZoomScaleRef.current
+          digitalZoomScaleRef.current,
+          effectiveRotationRef.current
         );
         if (newZoomedSig && !newZoomedSig.isBlank) {
           detectorRef.current.markCaptured(newZoomedSig);
@@ -2852,7 +2910,8 @@ export function ContinuousScanner({
             video,
             settingsRef.current.scanRegion,
             'contain',
-            digitalZoomScaleRef.current
+            digitalZoomScaleRef.current,
+            effectiveRotationRef.current
           );
           if (signature) {
             const nowMs = Date.now();
@@ -3019,6 +3078,7 @@ export function ContinuousScanner({
                     scanRegion: settingsRef.current.scanRegion,
                     objectFit: 'contain',
                     digitalZoom: digitalZoomScaleRef.current,
+                    rotationDegrees: effectiveRotationRef.current,
                   });
                   if (!cancelled && mountedRef.current && probeOcr?.parsed) {
                     const p = probeOcr.parsed;
@@ -3329,7 +3389,8 @@ export function ContinuousScanner({
       video,
       settings.scanRegion,
       'contain',
-      digitalZoomScaleRef.current
+      digitalZoomScaleRef.current,
+      effectiveRotationRef.current
     );
     if (sig) {
       detectorRef.current.markCaptured(sig);
@@ -3546,8 +3607,11 @@ export function ContinuousScanner({
       <div
         ref={viewportContainerRef}
         data-testid="camera-preview-viewport"
+        data-rotation={effectiveRotation}
         onPointerUp={handlePreviewPointerUp}
-        className="continuous-scanner-video relative w-full h-[56dvh] sm:h-[68dvh] lg:h-[78dvh] min-h-[280px] sm:min-h-[420px] max-h-[820px] bg-[#0B0F17] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none"
+        className={`continuous-scanner-video relative w-full aspect-video max-h-[72dvh] ${
+          isLive ? 'min-h-[200px] sm:min-h-[300px]' : 'min-h-[340px] sm:min-h-[380px]'
+        } bg-[#0B0F17] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none`}
       >
         {/* Compact Solving-Status / Answer HUD + Small Toggle */}
         {(() => {
@@ -3638,32 +3702,45 @@ export function ContinuousScanner({
             </div>
           );
         })()}
-        <video
-          ref={videoRef}
-          playsInline
-          muted
-          autoPlay
-          onResize={(e) => {
-            const v = e.currentTarget;
-            if (v.videoWidth > 16 && v.videoHeight > 16) {
-              setVideoDimensions({ w: v.videoWidth, h: v.videoHeight });
-              updateDiag({ videoResolution: `${v.videoWidth}x${v.videoHeight}` });
-            }
-          }}
-          style={{
-            transform:
-              digitalZoomScale > 1.001
-                ? `scale(${digitalZoomScale.toFixed(4)})`
-                : undefined,
-            transformOrigin: 'center center',
-          }}
-          aria-label="Continuous practice scanner live camera preview"
-          className={`w-full h-full object-contain bg-[#0B0F17] ${
-            digitalZoomScale > 1.001 ? 'will-change-transform' : ''
-          } transition-transform ${
-            isScrubbingZoom ? 'duration-0' : 'duration-200 ease-out'
-          } ${isLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
-        />
+        {(() => {
+          const videoLayout = computeRotatedVideoLayout({
+            containerWidth: previewBounds.w,
+            containerHeight: previewBounds.h,
+            rotation: effectiveRotation,
+            digitalZoom: digitalZoomScale,
+          });
+          return (
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              autoPlay
+              onResize={(e) => {
+                const v = e.currentTarget;
+                if (v.videoWidth > 16 && v.videoHeight > 16) {
+                  setVideoDimensions({ w: v.videoWidth, h: v.videoHeight });
+                  updateDiag({ videoResolution: `${v.videoWidth}x${v.videoHeight}` });
+                }
+              }}
+              style={{
+                width: videoLayout.widthPx ? `${videoLayout.widthPx}px` : undefined,
+                height: videoLayout.heightPx ? `${videoLayout.heightPx}px` : undefined,
+                transform: videoLayout.transform,
+                transformOrigin: 'center center',
+              }}
+              aria-label="Continuous practice scanner live camera preview"
+              className={`${
+                videoLayout.isQuarterTurn
+                  ? 'absolute left-1/2 top-1/2 max-w-none max-h-none'
+                  : 'w-full h-full'
+              } object-contain bg-[#0B0F17] ${
+                digitalZoomScale > 1.001 || effectiveRotation !== 0 ? 'will-change-transform' : ''
+              } transition-transform ${
+                isScrubbingZoom ? 'duration-0' : 'duration-200 ease-out'
+              } ${isLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+            />
+          );
+        })()}
 
         {/* iPhone-Style Double-Tap Focus Square & Focus Lock Indicator */}
         {focusState && isLive && (() => {
@@ -3815,7 +3892,7 @@ export function ContinuousScanner({
             data-testid="camera-fallback-panel"
             data-camera-state={cameraState}
             data-permission-state={permissionState}
-            className="absolute inset-0 z-10 flex items-center justify-center p-4 bg-[#F7F8FA]"
+            className="absolute inset-0 z-10 flex items-center justify-center p-4 bg-[#F7F8FA] overflow-y-auto"
           >
             <div className="w-full max-w-md rounded-xl border border-[#E5E7EB] bg-white p-4 sm:p-5 text-center space-y-3 shadow-xs">
               <div className="mx-auto w-10 h-10 rounded-xl bg-[#F7F8FA] border border-[#E5E7EB] flex items-center justify-center text-[#171717]">
@@ -4032,6 +4109,24 @@ export function ContinuousScanner({
               <Flashlight className="w-4 h-4" aria-hidden="true" />
             </button>
           )}
+
+          <button
+            type="button"
+            data-testid="rotate-camera-button"
+            onClick={handleRotateCamera}
+            aria-label={`Rotate camera preview (currently ${formatCameraRotationLabel(effectiveRotation)})`}
+            title={`Rotate camera preview (${formatCameraRotationLabel(effectiveRotation)})`}
+            className={`min-w-[44px] min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              effectiveRotation !== 0
+                ? 'border-[#6D5DFB] bg-[#6D5DFB]/10 text-[#6D5DFB]'
+                : 'border-[#E5E7EB] bg-white hover:bg-[#F7F8FA] text-[#171717]'
+            }`}
+          >
+            <RotateCw className="w-4 h-4" aria-hidden="true" />
+            <span className="font-mono-tabular">
+              {effectiveRotation === 0 ? 'Rotate' : formatCameraRotationLabel(effectiveRotation)}
+            </span>
+          </button>
 
           <button
             type="button"
