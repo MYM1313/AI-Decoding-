@@ -41,20 +41,17 @@ interface InFlightLockEntry {
   allowNearMatch: boolean;
   controller: AbortController;
   subscribers: number;
-  startedAtMs: number;
   promise: Promise<AnalyzeResponsePayload>;
 }
 
 export interface PracticeRequestLockOptions {
   ttlMs?: number;
   maxCompletedEntries?: number;
-  maxInFlightAgeMs?: number;
   nowMs?: () => number;
 }
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const DEFAULT_MAX_COMPLETED = 500;
-const DEFAULT_MAX_IN_FLIGHT_AGE_MS = 55_000;
 
 function makeCancelledError(): Error {
   const err = new Error('Request cancelled by client.');
@@ -142,7 +139,6 @@ export class PracticeRequestLockManager {
   private readonly completed = new Map<string, CompletedCacheEntry>();
   private readonly ttlMs: number;
   private readonly maxCompletedEntries: number;
-  private readonly maxInFlightAgeMs: number;
   private readonly nowMs: () => number;
 
   private stats = {
@@ -154,7 +150,6 @@ export class PracticeRequestLockManager {
   constructor(options: PracticeRequestLockOptions = {}) {
     this.ttlMs = Math.max(1000, options.ttlMs ?? DEFAULT_TTL_MS);
     this.maxCompletedEntries = Math.max(10, options.maxCompletedEntries ?? DEFAULT_MAX_COMPLETED);
-    this.maxInFlightAgeMs = Math.max(50, options.maxInFlightAgeMs ?? DEFAULT_MAX_IN_FLIGHT_AGE_MS);
     this.nowMs = options.nowMs ?? (() => Date.now());
   }
 
@@ -181,14 +176,6 @@ export class PracticeRequestLockManager {
     for (const [k, entry] of this.completed.entries()) {
       if (now - entry.completedAtMs > this.ttlMs) {
         this.completed.delete(k);
-      }
-    }
-    for (const [k, entry] of this.inFlight.entries()) {
-      if (entry.controller.signal.aborted || now - entry.startedAtMs > this.maxInFlightAgeMs) {
-        this.inFlight.delete(k);
-        if (!entry.controller.signal.aborted) {
-          entry.controller.abort();
-        }
       }
     }
   }
@@ -239,10 +226,8 @@ export class PracticeRequestLockManager {
     if (!q || q.length < 6) return null;
     const opts = input.options ?? [];
 
-    const now = this.nowMs();
     for (const entry of this.inFlight.values()) {
       if (entry.controller.signal.aborted || !entry.allowNearMatch) continue;
-      if (now - entry.startedAtMs > this.maxInFlightAgeMs) continue;
       if (textFingerprint && entry.fingerprint && entry.fingerprint === textFingerprint) {
         return entry;
       }
@@ -385,16 +370,7 @@ export class PracticeRequestLockManager {
       }
     }
 
-    // 3. Evict any stale/hung in-flight locks before coalescing
-    const now = this.nowMs();
-    const rawExisting = this.inFlight.get(resolved.lockKey);
-    if (rawExisting && (rawExisting.controller.signal.aborted || now - rawExisting.startedAtMs > this.maxInFlightAgeMs)) {
-      this.inFlight.delete(resolved.lockKey);
-      if (!rawExisting.controller.signal.aborted) {
-        rawExisting.controller.abort();
-      }
-    }
-
+    // 3. Coalesce onto active in-flight lock if the same or OCR-equivalent question/image is already being processed
     const existing =
       this.inFlight.get(resolved.lockKey) ??
       (resolved.allowsTextCrossMatch
@@ -441,7 +417,6 @@ export class PracticeRequestLockManager {
       allowNearMatch: resolved.allowsTextCrossMatch,
       controller,
       subscribers: 0,
-      startedAtMs: this.nowMs(),
       promise: sharedPromise,
     };
     this.inFlight.set(resolved.lockKey, entry);

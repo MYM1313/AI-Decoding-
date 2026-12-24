@@ -109,8 +109,6 @@ interface InFlightEntry {
   promise: Promise<AnalyzeClientResult>;
   controller: AbortController;
   subscribers: number;
-  startedAtMs: number;
-  maxAgeMs: number;
 }
 
 const inFlightRequests = new Map<string, InFlightEntry>();
@@ -416,16 +414,8 @@ export async function analyzePracticeQuestionRequest(
     : `text:${canonicalTextFingerprint || computeContentFingerprint(payload.question ?? '', payload.options ?? [])}`;
 
   const existing = inFlightRequests.get(dedupKey);
-  if (existing) {
-    const isStale = Date.now() - existing.startedAtMs > existing.maxAgeMs;
-    if (existing.controller.signal.aborted || isStale) {
-      inFlightRequests.delete(dedupKey);
-      if (!existing.controller.signal.aborted) {
-        existing.controller.abort();
-      }
-    } else {
-      return awaitEntryWithCallerSignal(dedupKey, existing, options.signal);
-    }
+  if (existing && !existing.controller.signal.aborted) {
+    return awaitEntryWithCallerSignal(dedupKey, existing, options.signal);
   }
 
   const controller = new AbortController();
@@ -921,8 +911,6 @@ export async function analyzePracticeQuestionRequest(
   const entry: InFlightEntry = {
     controller,
     subscribers: 0,
-    startedAtMs: Date.now(),
-    maxAgeMs: timeoutMs + 5_000,
     promise: sharedPromise,
   };
   inFlightRequests.set(dedupKey, entry);

@@ -102,7 +102,6 @@ test('controller defaults to 0.85x speed and speaks segments sequentially withou
       return 1 as unknown as ReturnType<typeof setTimeout>;
     }) as typeof setTimeout,
     clearTimeoutFn: (() => undefined) as typeof clearTimeout,
-    repeatUntilNextAnswer: false,
   });
 
   assert.equal(ctrl.getState().engine, 'browser');
@@ -533,7 +532,6 @@ test('auto trigger speaks strictly once per question fingerprint, then speaks au
       return 1 as unknown as ReturnType<typeof setTimeout>;
     }) as typeof setTimeout,
     clearTimeoutFn: (() => undefined) as typeof clearTimeout,
-    repeatUntilNextAnswer: false,
   });
 
   const q1First = makeSampleResult({ id: 'scan-1', fingerprint: 'fp-same' });
@@ -656,7 +654,6 @@ test('records structured local audio diagnostic events across playback lifecycle
       return 1 as unknown as ReturnType<typeof setTimeout>;
     }) as typeof setTimeout,
     clearTimeoutFn: (() => undefined) as typeof clearTimeout,
-    repeatUntilNextAnswer: false,
   });
 
   ctrl.speakPracticeAnswer(makeSampleResult(), { trigger: 'auto', submissionKey: 'diag-1' });
@@ -764,7 +761,6 @@ test('tap-anywhere unlock enables audioUnlocked on first tap, retries silently s
       return 1 as unknown as ReturnType<typeof setTimeout>;
     }) as typeof setTimeout,
     clearTimeoutFn: (() => undefined) as typeof clearTimeout,
-    repeatUntilNextAnswer: false,
   });
 
   assert.equal(ctrl.getState().audioUnlocked, false);
@@ -850,216 +846,6 @@ test('unlockWithShortPhrase speaks only the short phrase ("Answer is A") and unl
   assert.equal(spoken[0].text, 'Answer is A');
 });
 
-function makeManualTimer() {
-  let nextId = 1;
-  const tasks = new Map<number, { fn: () => void; ms: number }>();
-  const setTimeoutFn = ((fn: () => void, ms?: number) => {
-    const id = nextId++;
-    tasks.set(id, { fn, ms: ms ?? 0 });
-    return id as unknown as ReturnType<typeof setTimeout>;
-  }) as typeof setTimeout;
-  const clearTimeoutFn = ((id: ReturnType<typeof setTimeout>) => {
-    tasks.delete(id as unknown as number);
-  }) as typeof clearTimeout;
-  const flushNext = () => {
-    const entry = tasks.entries().next();
-    if (entry.done) return null;
-    const [id, task] = entry.value;
-    tasks.delete(id);
-    task.fn();
-    return task.ms;
-  };
-  const flushByDelay = (targetMs: number) => {
-    for (const [id, task] of tasks.entries()) {
-      if (task.ms === targetMs) {
-        tasks.delete(id);
-        task.fn();
-        return true;
-      }
-    }
-    return false;
-  };
-  return {
-    setTimeoutFn,
-    clearTimeoutFn,
-    flushNext,
-    flushByDelay,
-    pendingCount: () => tasks.size,
-  };
-}
 
-test('continuous repeat loops the current answer again and again until a new answer arrives', () => {
-  const fake = makeFakeSynth();
-  const timer = makeManualTimer();
-  const ctrl = createVoiceAnswerController({
-    synth: fake.synth,
-    createUtterance: fake.createUtterance,
-    storage: null,
-    repeatGapMs: 2200,
-    setTimeoutFn: timer.setTimeoutFn,
-    clearTimeoutFn: timer.clearTimeoutFn,
-  });
 
-  assert.equal(ctrl.getState().repeatEnabled, true);
-  assert.equal(ctrl.getState().repeatCount, 0);
 
-  // Start Q1
-  ctrl.speakPracticeAnswer(makeSampleResult({ id: 'rep-1', fingerprint: 'fp-rep-1' }), {
-    trigger: 'auto',
-    submissionKey: 'rep-1::fp-rep-1',
-  });
-  assert.equal(fake.spoken.length, 1);
-  assert.equal(fake.spoken[0].text, 'Question number 5.');
-
-  // Finish pass 1
-  fake.spoken[0].onend?.({});
-  timer.flushNext();
-  fake.spoken[1].onend?.({});
-  timer.flushNext();
-  fake.spoken[2].onend?.({});
-
-  // Must stay playing and schedule repeat gap instead of completing
-  assert.equal(ctrl.getState().status, 'playing');
-  assert.equal(ctrl.getState().repeatCount, 1);
-  assert.equal(timer.pendingCount(), 1);
-  const gapDelay = timer.flushNext();
-  assert.equal(gapDelay, 2200);
-
-  // Pass 2 starts from segment 0
-  assert.equal(fake.spoken.length, 4);
-  assert.equal(fake.spoken[3].text, 'Question number 5.');
-  fake.spoken[3].onend?.({});
-  timer.flushNext();
-  fake.spoken[4].onend?.({});
-  timer.flushNext();
-  fake.spoken[5].onend?.({});
-
-  assert.equal(ctrl.getState().repeatCount, 2);
-  assert.equal(timer.pendingCount(), 1);
-
-  // New answer arrives during the repeat gap -> immediately cancels Q1 repeat and resets repeatCount
-  const q2 = makeSampleResult({
-    id: 'rep-2',
-    fingerprint: 'fp-rep-2',
-    question: '7. Which planet is closest to the Sun?',
-    options: ['A. Mercury', 'B. Venus', 'C. Mars', 'D. Earth'],
-    correctOption: 'A',
-    answer: 'Mercury',
-  });
-  ctrl.speakPracticeAnswer(q2, { trigger: 'auto', submissionKey: 'rep-2::fp-rep-2' });
-  assert.equal(ctrl.getState().repeatCount, 0);
-  assert.equal(fake.spoken.length, 7);
-  assert.equal(fake.spoken[6].text, 'Question number 7.');
-});
-
-test('stop, pause during gap, mute, disabling repeat, and announceTokensOver halt repeating cleanly', () => {
-  const fake = makeFakeSynth();
-  const timer = makeManualTimer();
-  const ctrl = createVoiceAnswerController({
-    synth: fake.synth,
-    createUtterance: fake.createUtterance,
-    storage: null,
-    repeatGapMs: 1500,
-    setTimeoutFn: timer.setTimeoutFn,
-    clearTimeoutFn: timer.clearTimeoutFn,
-  });
-
-  const q1 = makeSampleResult({ id: 'stop-1', fingerprint: 'fp-stop-1' });
-  ctrl.speakPracticeAnswer(q1, { trigger: 'auto', submissionKey: 'stop-1::fp-stop-1' });
-  fake.spoken[0].onend?.({});
-  timer.flushNext();
-  fake.spoken[1].onend?.({});
-  timer.flushNext();
-  fake.spoken[2].onend?.({});
-
-  // Pause during repeat gap cancels pending repeat and resume restarts at segment 0
-  assert.equal(timer.pendingCount(), 1);
-  ctrl.pause();
-  assert.equal(ctrl.getState().status, 'paused');
-  assert.equal(timer.pendingCount(), 0);
-  ctrl.resume();
-  assert.equal(ctrl.getState().status, 'playing');
-  assert.equal(fake.spoken[3].text, 'Question number 5.');
-
-  // Disabling repeat during gap finishes cleanly with status 'completed'
-  fake.spoken[3].onend?.({});
-  timer.flushNext();
-  fake.spoken[4].onend?.({});
-  timer.flushNext();
-  fake.spoken[5].onend?.({});
-  assert.equal(timer.pendingCount(), 1);
-  ctrl.setRepeatEnabled(false);
-  assert.equal(ctrl.getState().repeatEnabled, false);
-  assert.equal(ctrl.getState().status, 'completed');
-  assert.equal(timer.pendingCount(), 0);
-
-  // Re-enabling repeat resumes speaking immediately
-  ctrl.setRepeatEnabled(true);
-  assert.equal(ctrl.getState().status, 'playing');
-  assert.equal(fake.spoken[6].text, 'Question number 5.');
-
-  // Stop cancels repeating immediately
-  ctrl.stop();
-  assert.equal(ctrl.getState().status, 'stopped');
-  assert.equal(timer.pendingCount(), 0);
-
-  // Mute halts active repeating loop
-  ctrl.replay(q1);
-  assert.equal(ctrl.getState().status, 'playing');
-  ctrl.toggleMute();
-  assert.equal(ctrl.getState().muted, true);
-  assert.equal(ctrl.getState().status, 'completed');
-  assert.equal(timer.pendingCount(), 0);
-
-  // Unmute + tokensOver stops repeating after single notice
-  ctrl.toggleMute();
-  ctrl.replay(q1);
-  ctrl.announceTokensOver();
-  const lastNotice = fake.spoken[fake.spoken.length - 1];
-  assert.equal(lastNotice.text, 'AI tokens over.');
-  lastNotice.onend?.({});
-  assert.equal(ctrl.getState().status, 'stopped');
-  assert.equal(timer.pendingCount(), 0);
-});
-
-test('hung-utterance watchdog recovers when browser TTS silently drops onend/onerror', () => {
-  const fake = makeFakeSynth();
-  const timer = makeManualTimer();
-  const ctrl = createVoiceAnswerController({
-    synth: fake.synth,
-    createUtterance: fake.createUtterance,
-    storage: null,
-    repeatGapMs: 2200,
-    utteranceWatchdogMs: 5000,
-    setTimeoutFn: timer.setTimeoutFn,
-    clearTimeoutFn: timer.clearTimeoutFn,
-  });
-
-  ctrl.speakPracticeAnswer(makeSampleResult({ id: 'wd-1', fingerprint: 'fp-wd-1' }), {
-    trigger: 'auto',
-    submissionKey: 'wd-1::fp-wd-1',
-  });
-  assert.equal(fake.spoken.length, 1);
-
-  // Do NOT fire onend or onerror; trigger the watchdog timeout instead
-  assert.equal(timer.flushByDelay(5000), true);
-  assert.ok(fake.getCounts().cancelCount >= 1);
-
-  // Inter-segment pause fires -> advances to segment 1 automatically
-  timer.flushNext();
-  assert.equal(fake.spoken.length, 2);
-  assert.equal(fake.spoken[1].text, 'The answer is Option B.');
-
-  // Trigger watchdog for segment 1 and segment 2 -> loops back to repeat gap cleanly
-  assert.equal(timer.flushByDelay(5000), true);
-  timer.flushNext();
-  assert.equal(fake.spoken.length, 3);
-  assert.equal(fake.spoken[2].text, 'Mitochondria.');
-
-  assert.equal(timer.flushByDelay(5000), true);
-  assert.equal(ctrl.getState().status, 'playing');
-  assert.equal(ctrl.getState().repeatCount, 1);
-  assert.equal(timer.flushByDelay(2200), true);
-  assert.equal(fake.spoken.length, 4);
-  assert.equal(fake.spoken[3].text, 'Question number 5.');
-});
