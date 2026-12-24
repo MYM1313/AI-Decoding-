@@ -22,6 +22,22 @@ export interface FrameCaptureResult {
 }
 
 const OCR_TIMEOUT_MS = 12000;
+const OCR_PARAM_TIMEOUT_MS = 4000;
+const OCR_TERMINATE_TIMEOUT_MS = 2500;
+
+async function withOcrTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    handle = setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (handle !== undefined) clearTimeout(handle);
+  }
+}
 
 /**
  * Synchronously snapshots an HTMLCanvasElement into an immutable PNG data URL string
@@ -714,16 +730,28 @@ export class LocalVisionPipeline {
       );
       if (splitLayout && this.worker && !this.disposed) {
         try {
-          const leftResult = await this.worker.recognize(
-            imageDataUrl,
-            { rectangle: splitLayout.leftRect },
-            { text: true, blocks: true }
+          const leftResult = await withOcrTimeout(
+            this.worker.recognize(
+              imageDataUrl,
+              { rectangle: splitLayout.leftRect },
+              { text: true, blocks: true }
+            ),
+            OCR_TIMEOUT_MS,
+            'OCR split left-pane recognition timed out.'
           );
-          await this.worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
-          const rightResult = await this.worker.recognize(
-            imageDataUrl,
-            { rectangle: splitLayout.rightRect },
-            { text: true, blocks: true }
+          await withOcrTimeout(
+            this.worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT }),
+            OCR_PARAM_TIMEOUT_MS,
+            'OCR parameter switch timed out.'
+          );
+          const rightResult = await withOcrTimeout(
+            this.worker.recognize(
+              imageDataUrl,
+              { rectangle: splitLayout.rightRect },
+              { text: true, blocks: true }
+            ),
+            OCR_TIMEOUT_MS,
+            'OCR split right-pane recognition timed out.'
           );
 
           const leftExtracted = extractMathAwareTextAndLines(
@@ -793,9 +821,11 @@ export class LocalVisionPipeline {
           });
         } finally {
           if (this.worker && !this.disposed) {
-            await this.worker
-              .setParameters({ tessedit_pageseg_mode: PSM.AUTO })
-              .catch(() => undefined);
+            await withOcrTimeout(
+              this.worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO }),
+              OCR_PARAM_TIMEOUT_MS,
+              'OCR parameter restore timed out.'
+            ).catch(() => undefined);
           }
         }
       }
@@ -854,7 +884,11 @@ export class LocalVisionPipeline {
     this.worker = null;
     this.initPromise = null;
     if (w) {
-      await w.terminate().catch(() => undefined);
+      await withOcrTimeout(
+        w.terminate(),
+        OCR_TERMINATE_TIMEOUT_MS,
+        'OCR worker terminate timed out.'
+      ).catch(() => undefined);
     }
   }
 
@@ -865,7 +899,11 @@ export class LocalVisionPipeline {
     this.initPromise = null;
     this.isRecognizing = false;
     if (w) {
-      await w.terminate().catch(() => undefined);
+      await withOcrTimeout(
+        w.terminate(),
+        OCR_TERMINATE_TIMEOUT_MS,
+        'OCR worker dispose timed out.'
+      ).catch(() => undefined);
     }
   }
 }

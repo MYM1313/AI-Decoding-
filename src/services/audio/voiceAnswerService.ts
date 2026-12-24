@@ -8,6 +8,7 @@ import { recordAudioDiagnostic, type AudioErrorDetails } from './audioDiagnostic
 
 export const DEFAULT_VOICE_SPEED = 0.85;
 export const DEFAULT_VOICE_VOLUME = 1.0;
+export const DEFAULT_REPEAT_GAP_MS = 2200;
 
 export const VOICE_SPEED_PRESETS = [
   { id: 'slow', label: 'Slow', rate: 0.75 },
@@ -47,6 +48,8 @@ export interface VoicePlaybackState {
   errorMessage: string | null;
   hasResult: boolean;
   audioUnlocked: boolean;
+  repeatEnabled: boolean;
+  repeatCount: number;
 }
 
 export interface SpeakPracticeOptions {
@@ -106,6 +109,9 @@ interface VoiceServiceDeps {
   clearTimeoutFn?: typeof clearTimeout;
   cancelSettleMs?: number;
   autoUnlockListeners?: boolean;
+  repeatUntilNextAnswer?: boolean;
+  repeatGapMs?: number;
+  utteranceWatchdogMs?: number;
 }
 
 const VOICE_PREFS_STORAGE_KEY = 'study_voice_answer_prefs_v1';
@@ -204,16 +210,21 @@ function getDefaultStorage(): StorageLike | null {
   return null;
 }
 
-function loadPrefs(storage: StorageLike | null): {
+function loadPrefs(
+  storage: StorageLike | null,
+  defaultRepeatEnabled: boolean
+): {
   speed: number;
   volume: number;
   muted: boolean;
+  repeatEnabled: boolean;
 } {
   if (!storage) {
     return {
       speed: DEFAULT_VOICE_SPEED,
       volume: DEFAULT_VOICE_VOLUME,
       muted: false,
+      repeatEnabled: defaultRepeatEnabled,
     };
   }
   try {
@@ -223,6 +234,7 @@ function loadPrefs(storage: StorageLike | null): {
         speed: DEFAULT_VOICE_SPEED,
         volume: DEFAULT_VOICE_VOLUME,
         muted: false,
+        repeatEnabled: defaultRepeatEnabled,
       };
     }
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -232,19 +244,22 @@ function loadPrefs(storage: StorageLike | null): {
       volume:
         typeof parsed.volume === 'number' ? clampVolume(parsed.volume) : DEFAULT_VOICE_VOLUME,
       muted: typeof parsed.muted === 'boolean' ? parsed.muted : false,
+      repeatEnabled:
+        typeof parsed.repeatEnabled === 'boolean' ? parsed.repeatEnabled : defaultRepeatEnabled,
     };
   } catch {
     return {
       speed: DEFAULT_VOICE_SPEED,
       volume: DEFAULT_VOICE_VOLUME,
       muted: false,
+      repeatEnabled: defaultRepeatEnabled,
     };
   }
 }
 
 function savePrefs(
   storage: StorageLike | null,
-  prefs: { speed: number; volume: number; muted: boolean }
+  prefs: { speed: number; volume: number; muted: boolean; repeatEnabled: boolean }
 ): void {
   if (!storage) return;
   try {
@@ -272,7 +287,10 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       : null);
 
   const storage = deps.storage !== undefined ? deps.storage : getDefaultStorage();
-  const initialPrefs = loadPrefs(storage);
+  const defaultRepeatEnabled = deps.repeatUntilNextAnswer ?? true;
+  const initialPrefs = loadPrefs(storage, defaultRepeatEnabled);
+  const repeatGapMs = Math.max(0, deps.repeatGapMs ?? DEFAULT_REPEAT_GAP_MS);
+  const watchdogEnabled = deps.utteranceWatchdogMs !== undefined || deps.synth === undefined;
 
   const setTimer = deps.setTimeoutFn ?? setTimeout;
   const clearTimer = deps.clearTimeoutFn ?? clearTimeout;
@@ -308,6 +326,8 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   let activeResult: PracticeResultRecord | null = null;
   let sessionToken = 0;
   let pauseTimerId: ReturnType<typeof setTimeout> | null = null;
+  let watchdogTimerId: ReturnType<typeof setTimeout> | null = null;
+  let awaitingRepeatGap = false;
   let activeUtterance: SpeechSynthesisUtteranceLike | null = null;
   let pausedBetweenSegments = false;
   let lastAutoSpokenKey: string | null = null;
@@ -349,6 +369,8 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       : 'Speech playback is unavailable in this browser. Written answers remain visible below.',
     hasResult: false,
     audioUnlocked: false,
+    repeatEnabled: initialPrefs.repeatEnabled,
+    repeatCount: 0,
   };
 
   const listeners = new Set<(next: VoicePlaybackState) => void>();
@@ -387,9 +409,28 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       clearTimer(pauseTimerId);
       pauseTimerId = null;
     }
+    awaitingRepeatGap = false;
+  };
+
+  const clearUtteranceWatchdog = () => {
+    if (watchdogTimerId !== null) {
+      clearTimer(watchdogTimerId);
+      watchdogTimerId = null;
+    }
+  };
+
+  const computeUtteranceWatchdogMs = (text: string): number => {
+    if (deps.utteranceWatchdogMs !== undefined) {
+      return Math.max(20, deps.utteranceWatchdogMs);
+    }
+    return Math.max(
+      10_000,
+      Math.min(35_000, Math.round((text.length * 160) / Math.max(0.5, state.speed)) + 6_000)
+    );
   };
 
   const detachActiveUtterance = () => {
+    clearUtteranceWatchdog();
     if (activeUtterance) {
       activeUtterance.onstart = null;
       activeUtterance.onend = null;
@@ -407,6 +448,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   const cancelHardwareSpeech = (reason = 'reset'): boolean => {
     sessionToken += 1;
     clearScheduledPause();
+    clearUtteranceWatchdog();
     pausedBetweenSegments = false;
     activeUtteranceStarted = false;
     const hadActiveUtterance = activeUtterance !== null;
@@ -542,75 +584,67 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
 
     let handledTerminalEvent = false;
 
-    utterance.onstart = () => {
-      if (token !== sessionToken || activeUtterance !== utterance) return;
-      audioUnlocked = true;
-      activeUtteranceStarted = true;
-      awaitingFirstPlayback = null;
-      pendingBlockedPlayback = null;
-      pendingVoicesRetry = null;
-      recordAudioDiagnostic(
-        index === 0 ? 'audio-playback-start' : 'audio-playback-progress',
-        {
-          mode: 'synth',
-          segmentIndex: index,
-          totalSegments: segments.length,
-          part: segment.part,
-          voiceName: chosenVoice?.name ?? state.voiceName,
-          stage,
-          rate: utterance.rate,
-        },
-        'voice-service'
-      );
-      emit({
-        status: 'playing',
-        currentSegmentIndex: index,
-        totalSegments: segments.length,
-        currentPart: segment.part,
-        voiceAvailable: Boolean(chosenVoice ?? state.voiceAvailable),
-        voiceName: chosenVoice?.name ?? state.voiceName,
-        errorMessage: null,
-        audioUnlocked: true,
-      });
-    };
+    const finishOrRepeatPlan = (segmentsLength: number) => {
+      const canRepeat =
+        state.repeatEnabled &&
+        !tokensOverAnnounced &&
+        !state.muted &&
+        state.volume > 0 &&
+        Boolean(activePlan?.eligible) &&
+        state.status !== 'paused' &&
+        state.status !== 'stopped' &&
+        segmentsLength > 0;
 
-    utterance.onend = () => {
-      if (handledTerminalEvent || token !== sessionToken) return;
-      handledTerminalEvent = true;
-      audioUnlocked = true;
-      activeUtteranceStarted = true;
-      awaitingFirstPlayback = null;
-      pendingBlockedPlayback = null;
-      pendingVoicesRetry = null;
-      detachActiveUtterance();
-
-      const nextIndex = index + 1;
-      if (nextIndex >= segments.length) {
+      if (state.repeatCount === 0 || !canRepeat) {
         recordAudioDiagnostic(
           'audio-playback-end',
-          { mode: 'synth', totalSegments: segments.length },
+          { mode: 'synth', totalSegments: segmentsLength, repeatCount: state.repeatCount },
           'voice-service'
         );
+      }
+
+      if (canRepeat) {
+        const nextRepeatCount = state.repeatCount + 1;
+        awaitingRepeatGap = true;
         emit({
-          status: 'completed',
-          currentSegmentIndex: segments.length,
-          currentPart: null,
+          status: 'playing',
+          currentSegmentIndex: 0,
+          currentPart: segments[0].part,
+          repeatCount: nextRepeatCount,
           errorMessage: null,
         });
+        scheduleNextSpeak(0, token, repeatGapMs, stage);
         return;
       }
 
-      recordAudioDiagnostic(
-        'audio-playback-progress',
-        {
-          mode: 'synth',
-          completedSegment: index,
-          nextSegment: nextIndex,
-          totalSegments: segments.length,
-          stage,
-        },
-        'voice-service'
-      );
+      emit({
+        status: 'completed',
+        currentSegmentIndex: segmentsLength,
+        currentPart: null,
+        errorMessage: null,
+      });
+    };
+
+    const advanceToNextSegment = () => {
+      const nextIndex = index + 1;
+      if (nextIndex >= segments.length) {
+        finishOrRepeatPlan(segments.length);
+        return;
+      }
+
+      if (state.repeatCount === 0) {
+        recordAudioDiagnostic(
+          'audio-playback-progress',
+          {
+            mode: 'synth',
+            completedSegment: index,
+            nextSegment: nextIndex,
+            totalSegments: segments.length,
+            stage,
+          },
+          'voice-service'
+        );
+      }
 
       if (state.status === 'paused') {
         pausedBetweenSegments = true;
@@ -634,6 +668,84 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       } else {
         speakSegmentAt(nextIndex, token, stage);
       }
+    };
+
+    const armUtteranceWatchdog = () => {
+      if (!watchdogEnabled) return;
+      clearUtteranceWatchdog();
+      const timeoutMs = computeUtteranceWatchdogMs(segment.text);
+      watchdogTimerId = setTimer(() => {
+        watchdogTimerId = null;
+        if (handledTerminalEvent || token !== sessionToken || activeUtterance !== utterance) {
+          return;
+        }
+        if (state.status === 'paused') {
+          return;
+        }
+        handledTerminalEvent = true;
+        detachActiveUtterance();
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore cancel error during watchdog recovery
+        }
+        logAudioError(
+          'UtteranceWatchdogTimeout',
+          `Speech utterance stalled past ${timeoutMs}ms; recovering automatically.`,
+          {
+            voiceAvailable: Boolean(chosenVoice ?? state.voiceAvailable),
+            isTextEmpty: !segment.text.trim(),
+            stage,
+          }
+        );
+        advanceToNextSegment();
+      }, timeoutMs);
+    };
+
+    utterance.onstart = () => {
+      if (token !== sessionToken || activeUtterance !== utterance) return;
+      audioUnlocked = true;
+      activeUtteranceStarted = true;
+      awaitingFirstPlayback = null;
+      pendingBlockedPlayback = null;
+      pendingVoicesRetry = null;
+      if (state.repeatCount === 0) {
+        recordAudioDiagnostic(
+          index === 0 ? 'audio-playback-start' : 'audio-playback-progress',
+          {
+            mode: 'synth',
+            segmentIndex: index,
+            totalSegments: segments.length,
+            part: segment.part,
+            voiceName: chosenVoice?.name ?? state.voiceName,
+            stage,
+            rate: utterance.rate,
+          },
+          'voice-service'
+        );
+      }
+      emit({
+        status: 'playing',
+        currentSegmentIndex: index,
+        totalSegments: segments.length,
+        currentPart: segment.part,
+        voiceAvailable: Boolean(chosenVoice ?? state.voiceAvailable),
+        voiceName: chosenVoice?.name ?? state.voiceName,
+        errorMessage: null,
+        audioUnlocked: true,
+      });
+    };
+
+    utterance.onend = () => {
+      if (handledTerminalEvent || token !== sessionToken) return;
+      handledTerminalEvent = true;
+      audioUnlocked = true;
+      activeUtteranceStarted = true;
+      awaitingFirstPlayback = null;
+      pendingBlockedPlayback = null;
+      pendingVoicesRetry = null;
+      detachActiveUtterance();
+      advanceToNextSegment();
     };
 
     utterance.onerror = (ev: unknown) => {
@@ -745,6 +857,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
 
     try {
       ensureSynthResumed();
+      armUtteranceWatchdog();
       synth.speak(utterance);
     } catch {
       detachActiveUtterance();
@@ -819,6 +932,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       submissionKey,
       errorMessage: null,
       hasResult: true,
+      repeatCount: 0,
     });
     const delayMs = didCancel && !options?.skipSettleDelay ? cancelSettleMs : 0;
     scheduleNextSpeak(0, token, delayMs, 'preferred');
@@ -1048,6 +1162,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
           ? plan.skipReason ?? null
           : null,
       hasResult: Boolean(result),
+      repeatCount: 0,
     });
   };
 
@@ -1144,6 +1259,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
 
   const pause = () => {
     if (!supported || state.status !== 'playing') return;
+    clearUtteranceWatchdog();
     if (pauseTimerId !== null) {
       clearScheduledPause();
       pausedBetweenSegments = true;
@@ -1325,6 +1441,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       speed: nextSpeed,
       volume: state.volume,
       muted: state.muted,
+      repeatEnabled: state.repeatEnabled,
     });
     const wasPlaying = state.status === 'playing';
     emit({ speed: nextSpeed });
@@ -1340,11 +1457,17 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       speed: state.speed,
       volume: nextVol,
       muted: nextMuted,
+      repeatEnabled: state.repeatEnabled,
     });
     const wasPlaying = state.status === 'playing';
     emit({ volume: nextVol, muted: nextMuted });
     if (wasPlaying) {
-      restartCurrentSegment();
+      if (nextMuted) {
+        cancelHardwareSpeech('muted');
+        emit({ status: 'completed', currentPart: null });
+      } else {
+        restartCurrentSegment();
+      }
     }
   };
 
@@ -1355,12 +1478,63 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       speed: state.speed,
       volume: nextVolume,
       muted: nextMuted,
+      repeatEnabled: state.repeatEnabled,
     });
     const wasPlaying = state.status === 'playing';
     emit({ muted: nextMuted, volume: nextVolume });
     if (wasPlaying) {
-      restartCurrentSegment();
+      if (nextMuted) {
+        cancelHardwareSpeech('muted');
+        emit({ status: 'completed', currentPart: null });
+      } else {
+        restartCurrentSegment();
+      }
     }
+  };
+
+  const setRepeatEnabled = (enabled: boolean) => {
+    const nextEnabled = Boolean(enabled);
+    savePrefs(storage, {
+      speed: state.speed,
+      volume: state.volume,
+      muted: state.muted,
+      repeatEnabled: nextEnabled,
+    });
+    emit({ repeatEnabled: nextEnabled });
+    if (!nextEnabled && awaitingRepeatGap) {
+      clearScheduledPause();
+      emit({
+        status: 'completed',
+        currentSegmentIndex: activePlan?.segments.length ?? 0,
+        currentPart: null,
+        errorMessage: null,
+      });
+      return;
+    }
+    if (
+      nextEnabled &&
+      state.status === 'completed' &&
+      activePlan?.eligible &&
+      activePlan.segments.length > 0 &&
+      !tokensOverAnnounced &&
+      !state.muted &&
+      state.volume > 0 &&
+      supported
+    ) {
+      const token = sessionToken;
+      emit({
+        status: 'playing',
+        currentSegmentIndex: 0,
+        currentPart: activePlan.segments[0].part,
+        repeatCount: state.repeatCount + 1,
+        errorMessage: null,
+      });
+      speakSegmentAt(0, token, 'preferred');
+    }
+  };
+
+  const toggleRepeat = () => {
+    setRepeatEnabled(!state.repeatEnabled);
   };
 
   const dispose = () => {
@@ -1411,6 +1585,8 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     setSpeed,
     setVolume,
     toggleMute,
+    setRepeatEnabled,
+    toggleRepeat,
     dispose,
   };
 }

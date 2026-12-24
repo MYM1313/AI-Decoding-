@@ -66,6 +66,15 @@ import {
   shouldSkipAutoPickDuplicate,
 } from '../services/vision/liveScanDedupe';
 import {
+  capLiveBackoffMs,
+  isAnalysisWatchdogExpired,
+  isCaptureWatchdogExpired,
+  LIVE_ANALYZE_TIMEOUT_MS,
+  refundQuestionBudgetAttempt,
+  resolveRetryWaitStatus,
+  shouldRefundQuestionBudgetOnError,
+} from '../services/vision/scannerResilience';
+import {
   CAMERA_ZOOM_PRESETS,
   clampCameraZoom,
   DEFAULT_CAMERA_ZOOM,
@@ -326,6 +335,9 @@ export function ContinuousScanner({
       analyzeAbortRef.current?.abort();
       activeRequestSeqRef.current += 1;
       isAnalyzingRef.current = false;
+      analyzingStartedAtMsRef.current = 0;
+      isCaptureBusyRef.current = false;
+      captureBusyStartedAtMsRef.current = 0;
       setIsAnalyzing(false);
     }
   }, [externalCancelEpoch]);
@@ -417,7 +429,16 @@ export function ContinuousScanner({
   const [, setOverlayHint] = useState<string>('Auto-scanning · Align question inside box');
 
   const isAnalyzingRef = useRef(false);
+  const analyzingStartedAtMsRef = useRef(0);
   const isCaptureBusyRef = useRef(false);
+  const captureBusyStartedAtMsRef = useRef(0);
+  const wasInBackoffRef = useRef(false);
+  const lastReportedQualityRef = useRef<number>(-1);
+  const lastReportedUnstableRef = useRef<boolean | null>(null);
+  const lastReportedBlurryRef = useRef<boolean | null>(null);
+  const lastReportedDetectorStateRef = useRef<string>('');
+  const lastReportedSceneDeltaRef = useRef<number>(-1);
+  const lastAttemptRestoreRef = useRef<(() => void) | null>(null);
   const zoomLevelRef = useRef<number>(zoomLevel);
   zoomLevelRef.current = zoomLevel;
   const digitalZoomScaleRef = useRef<number>(1.0);
@@ -1339,7 +1360,9 @@ export function ContinuousScanner({
       };
       onUsageUpdate(usageRef.current);
 
+      lastAttemptRestoreRef.current = restoreAttemptSnapshot;
       isAnalyzingRef.current = true;
+      analyzingStartedAtMsRef.current = attemptStartedAt;
       setIsAnalyzing(true);
       onStatusChange(
         'processing-question',
@@ -1435,7 +1458,11 @@ export function ContinuousScanner({
                   : {}),
                 maxOutputTokens: effectiveTokenBudget,
               },
-          { signal: controller.signal }
+          {
+            signal: controller.signal,
+            timeoutMs: LIVE_ANALYZE_TIMEOUT_MS,
+            maxAttempts: 1,
+          }
         );
 
         if (!mountedRef.current || reqSeq !== activeRequestSeqRef.current) return;
@@ -1680,17 +1707,23 @@ export function ContinuousScanner({
               count: retryDecision.nextRetryCount,
             };
             consecutiveApiFailuresRef.current += 1;
-            const retryUntil = Date.now() + retryDecision.backoffMs;
+            const cappedRetryMs = capLiveBackoffMs(err.code, retryDecision.backoffMs);
+            const retryUntil = Date.now() + cappedRetryMs;
             apiBackoffUntilRef.current = retryUntil;
             autoPickHoldUntilRef.current = retryUntil;
+            wasInBackoffRef.current = true;
+            // Refund transient upstream/network errors so a brief outage never permanently locks out this question.
+            if (shouldRefundQuestionBudgetOnError(err.code)) {
+              refundQuestionBudgetAttempt(questionAttemptCountsRef.current, retryQuestionKey);
+            }
             // Unlock the stationary question so the auto-scan loop retries it automatically
             // once the short backoff elapses — no phone shake required.
             restoreAttemptSnapshot();
             detectorRef.current.reset();
-            const waitSec = Math.max(1, Math.ceil(retryDecision.backoffMs / 1000));
+            const waitSec = Math.max(1, Math.ceil(cappedRetryMs / 1000));
             onAnalysisError(null);
             onStatusChange(
-              retryDecision.isRateLimited ? 'throttled' : 'processing-question',
+              resolveRetryWaitStatus(),
               retryDecision.isRateLimited
                 ? `Rate limit active · Retrying automatically in ${waitSec}s`
                 : `Temporary delay · Retrying automatically in ${waitSec}s`
@@ -1701,16 +1734,23 @@ export function ContinuousScanner({
 
           if (triggerSource === 'auto-pick') {
             refreshSceneLock({ lockAsAnswered: false });
+            if (shouldRefundQuestionBudgetOnError(err.code)) {
+              refundQuestionBudgetAttempt(questionAttemptCountsRef.current, retryQuestionKey);
+            }
           }
           consecutiveApiFailuresRef.current += 1;
-          const backoffMs = computeAutoPickBackoffMs(
+          const backoffMs = capLiveBackoffMs(
             err.code,
-            err.retryAfterMs,
-            consecutiveApiFailuresRef.current
+            computeAutoPickBackoffMs(
+              err.code,
+              err.retryAfterMs,
+              consecutiveApiFailuresRef.current
+            )
           );
           const backoffUntil = Date.now() + backoffMs;
           apiBackoffUntilRef.current = backoffUntil;
           autoPickHoldUntilRef.current = backoffUntil;
+          wasInBackoffRef.current = true;
 
           if (err.code === 'RATE_LIMITED') {
             const waitSec = Math.max(1, Math.ceil(backoffMs / 1000));
@@ -1783,14 +1823,19 @@ export function ContinuousScanner({
               count: retryDecision.nextRetryCount,
             };
             consecutiveApiFailuresRef.current += 1;
-            const retryUntil = Date.now() + retryDecision.backoffMs;
+            const cappedRetryMs = capLiveBackoffMs('ERROR', retryDecision.backoffMs);
+            const retryUntil = Date.now() + cappedRetryMs;
             apiBackoffUntilRef.current = retryUntil;
             autoPickHoldUntilRef.current = retryUntil;
+            wasInBackoffRef.current = true;
             restoreAttemptSnapshot();
             detectorRef.current.reset();
-            const waitSec = Math.max(1, Math.ceil(retryDecision.backoffMs / 1000));
+            const waitSec = Math.max(1, Math.ceil(cappedRetryMs / 1000));
             onAnalysisError(null);
-            onStatusChange('processing-question', `Temporary delay · Retrying automatically in ${waitSec}s`);
+            onStatusChange(
+              resolveRetryWaitStatus(),
+              `Temporary delay · Retrying automatically in ${waitSec}s`
+            );
             setOverlayHint(`Retrying automatically in ${waitSec}s...`);
             return;
           }
@@ -1800,9 +1845,14 @@ export function ContinuousScanner({
           }
           consecutiveApiFailuresRef.current += 1;
           const backoffUntil =
-            Date.now() + computeAutoPickBackoffMs('ERROR', undefined, consecutiveApiFailuresRef.current);
+            Date.now() +
+            capLiveBackoffMs(
+              'ERROR',
+              computeAutoPickBackoffMs('ERROR', undefined, consecutiveApiFailuresRef.current)
+            );
           apiBackoffUntilRef.current = backoffUntil;
           autoPickHoldUntilRef.current = backoffUntil;
+          wasInBackoffRef.current = true;
           onStatusChange('error', message);
           onAnalysisError(message);
           emitVisibilityAlert(
@@ -1817,6 +1867,8 @@ export function ContinuousScanner({
       } finally {
         if (reqSeq === activeRequestSeqRef.current) {
           isAnalyzingRef.current = false;
+          analyzingStartedAtMsRef.current = 0;
+          lastAttemptRestoreRef.current = null;
           if (mountedRef.current) {
             setIsAnalyzing(false);
           }
@@ -1847,6 +1899,7 @@ export function ContinuousScanner({
     ) => {
       if (!isVideoElementReady(video) || isAnalyzingRef.current || isCaptureBusyRef.current) return;
       isCaptureBusyRef.current = true;
+      captureBusyStartedAtMsRef.current = Date.now();
       try {
 
       const currentSettings = settingsRef.current;
@@ -1981,6 +2034,7 @@ export function ContinuousScanner({
       });
       } finally {
         isCaptureBusyRef.current = false;
+        captureBusyStartedAtMsRef.current = 0;
       }
     },
     [getOcrPipeline, onStatusChange, processRecognizedQuestion]
@@ -2842,6 +2896,42 @@ export function ContinuousScanner({
       if (cancelled || !mountedRef.current) return;
 
       try {
+        const nowWatchMs = Date.now();
+        // Hard watchdog: never allow a hung fetch/promise/IndexedDB write to freeze "Solving..." for minutes.
+        if (
+          isAnalyzingRef.current &&
+          isAnalysisWatchdogExpired(analyzingStartedAtMsRef.current, nowWatchMs)
+        ) {
+          devWarn('live-analysis-watchdog-reset', {
+            elapsedMs: nowWatchMs - analyzingStartedAtMsRef.current,
+          });
+          analyzeAbortRef.current?.abort();
+          analyzeAbortRef.current = null;
+          activeRequestSeqRef.current += 1;
+          isAnalyzingRef.current = false;
+          analyzingStartedAtMsRef.current = 0;
+          isCaptureBusyRef.current = false;
+          captureBusyStartedAtMsRef.current = 0;
+          lastAttemptRestoreRef.current?.();
+          lastAttemptRestoreRef.current = null;
+          detectorRef.current.reset();
+          setIsAnalyzing(false);
+          onStatusChange('watching-scene', 'Request timed out — resuming continuous scan');
+          setOverlayHint('Resuming auto-scan...');
+        } else if (
+          isCaptureBusyRef.current &&
+          !isAnalyzingRef.current &&
+          isCaptureWatchdogExpired(captureBusyStartedAtMsRef.current, nowWatchMs)
+        ) {
+          devWarn('live-capture-watchdog-reset', {
+            elapsedMs: nowWatchMs - captureBusyStartedAtMsRef.current,
+          });
+          isCaptureBusyRef.current = false;
+          captureBusyStartedAtMsRef.current = 0;
+          detectorRef.current.reset();
+          onStatusChange('watching-scene', 'Scanner recovered — continuing auto-scan');
+        }
+
         const video = videoRef.current;
         if (
           video &&
@@ -2863,10 +2953,20 @@ export function ContinuousScanner({
               digitalZoomScaleRef.current
             );
             liveImageQualityRef.current = quality.qualityScore;
-            setLiveImageQuality(quality.qualityScore);
+            if (lastReportedQualityRef.current !== quality.qualityScore) {
+              lastReportedQualityRef.current = quality.qualityScore;
+              setLiveImageQuality(quality.qualityScore);
+            }
 
             let inCooldownOrHold =
               nowMs < apiBackoffUntilRef.current || nowMs < autoPickHoldUntilRef.current;
+
+            if (!inCooldownOrHold && wasInBackoffRef.current) {
+              wasInBackoffRef.current = false;
+              detectorRef.current.reset();
+              onStatusChange('watching-scene', 'Resuming continuous auto-scan...');
+              setOverlayHint('Auto-scanning active');
+            }
 
             if (inCooldownOrHold) {
               // If a new question enters view while holding on an older question, leave the hold immediately.
@@ -2917,14 +3017,17 @@ export function ContinuousScanner({
               if (sceneChanged) {
                 currentParsedQuestionRef.current = null;
                 autoOptimizerRef.current.onNewPageDetected(nowMs, zoomLevelRef.current);
-                setLiveOcrConfidence(0);
+                setLiveOcrConfidence((prev) => (prev === 0 ? prev : 0));
               }
 
               const unstable =
                 evalResult.motionDelta > 0.12 ||
                 evalResult.reason === 'scene-changing' ||
                 evalResult.reason === 'stabilizing';
-              setIsMotionUnstable(unstable);
+              if (lastReportedUnstableRef.current !== unstable) {
+                lastReportedUnstableRef.current = unstable;
+                setIsMotionUnstable(unstable);
+              }
 
               const hasCleanQuestionInView = Boolean(
                 currentParsedQuestionRef.current?.isValidPracticeQuestion &&
@@ -2933,12 +3036,23 @@ export function ContinuousScanner({
               const blurry = Boolean(
                 (signature.isBlurry || quality.issues.includes('blur')) && !hasCleanQuestionInView
               );
-              setIsBlurry(blurry);
+              if (lastReportedBlurryRef.current !== blurry) {
+                lastReportedBlurryRef.current = blurry;
+                setIsBlurry(blurry);
+              }
 
-              updateDiag({
-                detectorState: evalResult.state,
-                lastSceneDelta: Number(evalResult.sceneDelta.toFixed(3)),
-              });
+              const roundedDelta = Number(evalResult.sceneDelta.toFixed(3));
+              if (
+                lastReportedDetectorStateRef.current !== evalResult.state ||
+                lastReportedSceneDeltaRef.current !== roundedDelta
+              ) {
+                lastReportedDetectorStateRef.current = evalResult.state;
+                lastReportedSceneDeltaRef.current = roundedDelta;
+                updateDiag({
+                  detectorState: evalResult.state,
+                  lastSceneDelta: roundedDelta,
+                });
+              }
 
               const optAction = autoOptimizerRef.current.evaluateTick({
                 nowMs,

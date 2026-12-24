@@ -4,6 +4,7 @@ import {
   Loader2,
   Pause,
   Play,
+  Repeat,
   RotateCcw,
   Square,
   Volume2,
@@ -170,6 +171,14 @@ export function VoiceAnswerPanel({ result }: VoiceAnswerPanelProps) {
                 {speedText}
                 {isDefaultSpeed ? ' default' : ''}
               </span>
+              {voiceState.repeatEnabled && isPlaying && (
+                <>
+                  <span aria-hidden="true" className="text-[#D4D4D8]">·</span>
+                  <span data-testid="voice-repeat-status" className="text-[#6D5DFB] font-medium">
+                    Repeating{voiceState.repeatCount > 0 ? ` (${voiceState.repeatCount + 1})` : ''}
+                  </span>
+                </>
+              )}
             </div>
 
             <p className="text-[11px] text-[#52525B] truncate">
@@ -246,6 +255,23 @@ export function VoiceAnswerPanel({ result }: VoiceAnswerPanelProps) {
               <span>Replay</span>
             </button>
           )}
+
+          <button
+            type="button"
+            data-audio-control="true"
+            data-testid="voice-repeat-btn"
+            onClick={() => voiceAnswerService.toggleRepeat()}
+            aria-pressed={voiceState.repeatEnabled}
+            aria-label={voiceState.repeatEnabled ? 'Turn off repeat until next answer' : 'Turn on repeat until next answer'}
+            className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5DFB] ${
+              voiceState.repeatEnabled
+                ? 'border-[#6D5DFB]/40 bg-[#6D5DFB]/10 text-[#6D5DFB] hover:bg-[#6D5DFB]/15'
+                : 'border-[#E5E7EB] bg-white hover:bg-[#EFEFF2] text-[#52525B]'
+            }`}
+          >
+            <Repeat className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{voiceState.repeatEnabled ? 'Repeat ON' : 'Repeat'}</span>
+          </button>
 
           <button
             type="button"

@@ -1611,13 +1611,22 @@ export async function analyzePracticeQuestion(
   const standardModel = hasImage ? config.visionModel || config.model : config.model;
   const primaryModel = selectModelForRoutingTier(routingTier, hasImage, config);
 
-  const modelQueue = Array.from(
+  const rawModelQueue = Array.from(
     new Set(
       [primaryModel, standardModel, config.fallbackModel].filter(
         (m): m is string => Boolean(m && m.trim())
       )
     )
   );
+  const nowForModels = Date.now();
+  const healthyModels = rawModelQueue.filter(
+    (m) => !keyPool.isModelTemporarilyUnavailable(m, nowForModels)
+  );
+  const cooledModels = rawModelQueue.filter((m) =>
+    keyPool.isModelTemporarilyUnavailable(m, nowForModels)
+  );
+  const modelQueue =
+    healthyModels.length > 0 ? [...healthyModels, ...cooledModels] : rawModelQueue;
   let lastError: NaraRouterServiceError | undefined;
   let rotatedCount = 0;
   const maxRotations = Math.max(0, keyPool.getConfiguredCount() - 1);
