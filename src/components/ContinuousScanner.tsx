@@ -2191,15 +2191,15 @@ export function ContinuousScanner({
         const preferredConstraints: MediaTrackConstraints = targetDeviceId
           ? {
               deviceId: { exact: targetDeviceId },
-              width: { ideal: 1920, max: 3840 },
-              height: { ideal: 1080, max: 2160 },
-              aspectRatio: { ideal: 16 / 9 },
+              width: { ideal: 1080, max: 2160 },
+              height: { ideal: 1920, max: 3840 },
+              aspectRatio: { ideal: 9 / 16 },
             }
           : {
               facingMode: { ideal: targetFacing },
-              width: { ideal: 1920, max: 3840 },
-              height: { ideal: 1080, max: 2160 },
-              aspectRatio: { ideal: 16 / 9 },
+              width: { ideal: 1080, max: 2160 },
+              height: { ideal: 1920, max: 3840 },
+              aspectRatio: { ideal: 9 / 16 },
             };
 
         let acquiredStream: MediaStream | null = null;
@@ -3608,6 +3608,13 @@ export function ContinuousScanner({
         ref={viewportContainerRef}
         data-testid="camera-preview-viewport"
         data-rotation={effectiveRotation}
+        data-video-orientation={
+          videoDimensions.w > 0 && videoDimensions.h > 0
+            ? videoDimensions.h > videoDimensions.w
+              ? 'portrait'
+              : 'landscape'
+            : 'unknown'
+        }
         onPointerUp={handlePreviewPointerUp}
         className={`continuous-scanner-video relative w-full aspect-video max-h-[72dvh] ${
           isLive ? 'min-h-[200px] sm:min-h-[300px]' : 'min-h-[340px] sm:min-h-[380px]'

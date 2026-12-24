@@ -1,6 +1,6 @@
 export type CameraRotationDegrees = 0 | 90 | 180 | 270;
 
-export const CAMERA_ROTATION_STORAGE_KEY = 'practice_scanner_camera_rotation_v1';
+export const CAMERA_ROTATION_STORAGE_KEY = 'practice_scanner_camera_rotation_v2';
 
 export const CAMERA_ROTATION_STEPS: readonly CameraRotationDegrees[] = [0, 90, 180, 270];
 
@@ -23,9 +23,9 @@ export function getNextCameraRotation(current: CameraRotationDegrees): CameraRot
 }
 
 /**
- * Returns the effective rotation degrees to present the camera stream in horizontal landscape.
- * When the user has not picked a manual override, portrait streams (height > width) automatically
- * rotate 90° clockwise to fill the landscape preview horizontally.
+ * Returns the effective rotation degrees for the camera video inside the landscape preview.
+ * By default (no manual override), keeps the stream in its natural upright orientation (0°)
+ * so portrait camera video stays portrait inside the horizontal landscape preview frame.
  */
 export function resolveEffectiveCameraRotation(params: {
   manualRotation: CameraRotationDegrees | null;
@@ -34,9 +34,6 @@ export function resolveEffectiveCameraRotation(params: {
 }): CameraRotationDegrees {
   if (params.manualRotation !== null) {
     return params.manualRotation;
-  }
-  if (params.videoWidth > 0 && params.videoHeight > 0 && params.videoHeight > params.videoWidth) {
-    return 90;
   }
   return 0;
 }

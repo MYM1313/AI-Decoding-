@@ -34,10 +34,10 @@ function makeMemoryStorage(): Storage {
   };
 }
 
-test('resolveEffectiveCameraRotation automatically rotates portrait streams 90deg to landscape unless overridden', () => {
+test('resolveEffectiveCameraRotation keeps portrait streams upright (0deg) by default and honors manual overrides', () => {
   assert.equal(
     resolveEffectiveCameraRotation({ manualRotation: null, videoWidth: 720, videoHeight: 1280 }),
-    90
+    0
   );
   assert.equal(
     resolveEffectiveCameraRotation({ manualRotation: null, videoWidth: 1280, videoHeight: 720 }),
@@ -46,6 +46,10 @@ test('resolveEffectiveCameraRotation automatically rotates portrait streams 90de
   assert.equal(
     resolveEffectiveCameraRotation({ manualRotation: 270, videoWidth: 720, videoHeight: 1280 }),
     270
+  );
+  assert.equal(
+    resolveEffectiveCameraRotation({ manualRotation: 90, videoWidth: 720, videoHeight: 1280 }),
+    90
   );
   assert.equal(
     resolveEffectiveCameraRotation({ manualRotation: 0, videoWidth: 720, videoHeight: 1280 }),
